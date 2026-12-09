@@ -19,7 +19,7 @@ autopilot agent.
             │  citation audit · enrichment · hiring & tech signals · ICP scoring  │
             │  · outreach drafts + lint · SEO audit · content gap · page watch    │
             └───────────────┬────────────────────────────────────────────────────┘
-                   optional │ pip install "atlas-gtm[llm]"
+                   optional │ pip install -e ".[llm]"
             ┌───────────────┴────────────────────────────────────────────────────┐
             │  Claude layer: deep research (plan → search → verify → write) and  │
             │  autopilot (Claude driving the same tools)                         │
@@ -49,11 +49,12 @@ autopilot agent.
 ## Install
 
 ```bash
-pip install "git+https://github.com/<you>/atlas-gtm.git"        # tools + MCP server + CLI
-pip install "atlas-gtm[llm] @ git+https://github.com/<you>/atlas-gtm.git"   # + optional Claude layer
+git clone https://github.com/GopalGB/atlas-gtm.git && cd atlas-gtm
+pip install -e .            # tools + MCP server + CLI (zero tokens)
+pip install -e ".[llm]"     # + optional Claude layer
 ```
 
-Or from a clone: `pip install -e ".[dev]"`. Python 3.10+.
+Not on PyPI yet. Python 3.10+.
 
 ## Connect it to your agent
 
@@ -63,7 +64,8 @@ Or from a clone: `pip install -e ".[dev]"`. Python 3.10+.
 claude mcp add atlas-gtm -- atlas mcp
 ```
 
-Opening this repo in Claude Code also works: the included `.mcp.json` registers the server.
+Once `atlas` is installed and on your PATH, opening this repo in Claude Code also works: the
+included `.mcp.json` registers the server.
 
 **Claude Desktop / Cursor / Windsurf / any MCP client.** Run `atlas mcp-config` for a ready-made
 snippet:
@@ -160,11 +162,15 @@ atlas watch https://competitor.com/pricing     # run on a schedule; reports adde
 ## Optional: the Claude layer (spends tokens)
 
 ```bash
-pip install "atlas-gtm[llm]"
+pip install -e ".[llm]"
 ant auth login        # or set ANTHROPIC_API_KEY
 atlas deep-research "What is driving fraud-prevention spend at Indian fintechs in 2026?" --depth deep
 atlas autopilot "Find 15 Series A-C fintechs in India that fit examples/icp.yaml, score them, and draft outreach for the top 5"
 ```
+
+> If you run `ant auth login` inside Claude Code and Claude Code warns that its own `/login` is
+> expiring or has ended, run `/login` first. Otherwise Claude Code can switch to this sign-in
+> without asking, which sends the conversation so far to the Console organization and bills it.
 
 - **Deep research.** Plans sub-questions, then investigates them in parallel with Claude's web
   search, which returns native citations carrying the verbatim cited text. It verifies each claim
