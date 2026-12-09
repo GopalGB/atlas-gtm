@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "atlas-gtm": {
+      "command": "atlas",
+      "args": ["mcp"]
+    }
+  }
+}

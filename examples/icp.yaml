@@ -1,0 +1,14 @@
+# Ideal customer profile used by `atlas score` / score_company / score_accounts.
+# Every field is optional; unknown data never counts against a lead.
+name: fintech-fraud-api
+keywords: ["fraud", "payments", "fintech", "lending", "marketplace", "chargebacks"]
+negative_keywords: ["agency", "consulting firm"]
+tech_any: ["Stripe", "Razorpay", "Segment"]      # boost if any detected on the site
+tech_none: []                                     # e.g. a competitor's script -> disqualify
+countries: ["IN", "SG", "AE"]
+min_employees: 20
+max_employees: 1000
+require_pages: ["pricing", "docs"]                # developer-facing, self-serve signals
+hiring_departments: ["engineering", "sales", "legal/compliance"]
+gtm_motion: product-led                           # or sales-led
+weights: {keywords: 0.35, hiring: 0.2, tech: 0.15, geo: 0.1, size: 0.1, pages: 0.1}

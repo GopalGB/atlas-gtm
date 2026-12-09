@@ -1,1 +1,241 @@
-# atlas-gtm
+# Atlas GTM
+
+**Research, lead generation, sales and marketing tools that any AI agent can use, at zero LLM-token cost.**
+
+Atlas is a toolbox, not another chatbot. Its 28 tools are deterministic code: search APIs, polite
+crawling, HTML parsing, BM25 ranking and rule-based scoring. Your agent's own model does the
+reasoning, so Atlas adds no LLM bill of its own. You plug it into Claude Code, Claude Desktop,
+Cursor or your own framework through **MCP**, the **CLI** (JSON out) or **exported tool schemas**.
+If you want Atlas to run on its own, an **optional Claude layer** adds deep research and an
+autopilot agent.
+
+```
+            ┌──────────── your agent (Claude Code, Cursor, custom...) ───────────┐
+            │                does the thinking with its own model                 │
+            └───────────────┬───────────────────────┬────────────────────────────┘
+                     MCP (atlas mcp)         CLI / JSON schemas
+            ┌───────────────┴───────────────────────┴────────────────────────────┐
+            │  Atlas tools (zero tokens): search · fetch · evidence ledger ·      │
+            │  citation audit · enrichment · hiring & tech signals · ICP scoring  │
+            │  · outreach drafts + lint · SEO audit · content gap · page watch    │
+            └───────────────┬────────────────────────────────────────────────────┘
+                   optional │ pip install "atlas-gtm[llm]"
+            ┌───────────────┴────────────────────────────────────────────────────┐
+            │  Claude layer: deep research (plan → search → verify → write) and  │
+            │  autopilot (Claude driving the same tools)                         │
+            └────────────────────────────────────────────────────────────────────┘
+```
+
+## Why it's different
+
+- **Zero-token by default.** Atlas makes no hidden model calls. Tool results are compact JSON with
+  bounded sizes (`limit` and `max_chars`), and the HTTP cache makes repeated calls free. That saves
+  the calling agent's context too.
+- **Citation discipline modeled on legal-research tools.** `research_gather` keeps only
+  *verbatim* sentences from sources it actually fetched. Each source gets a credibility tier. Atlas
+  flags corroboration between sources and numeric conflicts between them. `research_check_citations`
+  audits any draft sentence by sentence (unknown `[n]`, unsupported claims, uncited figures), and
+  `research_build_report` adds a bibliography and an audit footer.
+- **Real buying signals from first-party sources.** Atlas reads a company's own website for tech
+  stack, pricing model, GTM motion, key pages and location hints. It reads open roles by department
+  from public Greenhouse, Lever, Ashby and Workable boards, and turns them into signals like
+  *"scaling sales team (39 open roles)"* or *"hiring RevOps"*.
+- **Transparent scoring.** ICP scores come with reasons and list the data that was missing. Unknown
+  data never counts against a lead, and disqualifiers are explicit.
+- **Safe by design.** Atlas respects robots.txt, rate-limits each host, collects only role-based
+  emails (no personal contact scraping), and produces outreach as drafts only. The one tool that
+  writes to an external system (HubSpot) is flagged, and autopilot withholds it unless you opt in.
+
+## Install
+
+```bash
+pip install "git+https://github.com/<you>/atlas-gtm.git"        # tools + MCP server + CLI
+pip install "atlas-gtm[llm] @ git+https://github.com/<you>/atlas-gtm.git"   # + optional Claude layer
+```
+
+Or from a clone: `pip install -e ".[dev]"`. Python 3.10+.
+
+## Connect it to your agent
+
+**Claude Code**
+
+```bash
+claude mcp add atlas-gtm -- atlas mcp
+```
+
+Opening this repo in Claude Code also works: the included `.mcp.json` registers the server.
+
+**Claude Desktop / Cursor / Windsurf / any MCP client.** Run `atlas mcp-config` for a ready-made
+snippet:
+
+```json
+{ "mcpServers": { "atlas-gtm": { "command": "atlas", "args": ["mcp"] } } }
+```
+
+**Any other framework (OpenAI-style, LangGraph, CrewAI, your own loop)**
+
+```bash
+atlas tools schema --format openai > atlas_tools.json      # or --format anthropic / json
+```
+
+```python
+from atlas_gtm import registry
+registry.call("enrich_company", {"domain": "acme.com"})   # -> {"ok": true, "result": {...}}
+```
+
+**Shell-capable agents** can call the CLI directly. It prints compact JSON when piped:
+
+```bash
+atlas call score_company --args '{"domain":"acme.com","icp":{"keywords":["fraud"]}}'
+```
+
+## The tools
+
+| Category | Tools |
+|---|---|
+| Research | `web_search`, `fetch_page`, `research_gather`, `research_ledger`, `research_verify_claims`, `research_check_citations`, `research_build_report`, `source_credibility` |
+| Leads | `discover_companies`, `enrich_company`, `hiring_signals`, `detect_tech_stack`, `score_company`, `score_accounts`, `list_accounts`, `export_accounts`, `crm_push_hubspot`* |
+| Sales | `company_news`, `outreach_hooks`, `outreach_sequence`, `lint_email` |
+| Marketing | `seo_audit`, `content_gap`, `serp_snapshot`, `watch_page` |
+| Workspace | `save_note`, `list_artifacts`, `atlas_status` |
+
+\* writes to an external system, so ask the user first. Run `atlas tools list` for one-line descriptions.
+
+**Search sources.** These work with no keys: `news` (Google News RSS), `hackernews`, `github`,
+`openalex`, `arxiv`, `crossref` and `wikipedia`. `sec` (EDGAR full-text) also needs no key, but set
+`ATLAS_SEC_CONTACT` to identify yourself. General `web` search uses whichever provider you
+configure: **SearXNG (free, self-hosted)**, Brave, Tavily or Serper. If none is configured, an
+agent with its own web search just passes URLs to `research_gather` or `fetch_page`.
+
+Free general web search in one command:
+
+```bash
+docker compose up -d searxng && export SEARXNG_URL=http://localhost:8080
+```
+
+## Workflows
+
+### Research with an audit trail (zero tokens)
+
+```bash
+atlas research "How large is the fraud detection market and how fast is it growing?" \
+  -u https://example.com/market-report -u https://example.com/news-article
+# -> ledger_id, sources [id, url, credibility tier], verbatim quotes E1..En, possible_conflicts
+```
+
+Your agent then writes the answer and cites `[source_id]`. `atlas report "Fraud market" draft.md
+<ledger_id>` audits the draft and saves it with a bibliography. Through MCP, the agent runs the
+same loop: `research_gather` → write → `research_check_citations` → fix → `research_build_report`.
+
+### Lead generation
+
+```bash
+atlas discover "fraud detection API for fintech India" --limit 25
+atlas score acmepay.io other.com --icp examples/icp.yaml      # enriches if needed, ranks with reasons
+atlas export --min-score 55                                     # workspace/accounts.csv
+```
+
+`examples/icp.yaml` covers keywords, negative keywords, `tech_any` and `tech_none`, countries,
+employee range, required pages, hiring departments, GTM motion and weights.
+
+### Sales outreach (drafts only)
+
+```bash
+atlas news "Acme Pay"
+atlas sequence acmepay.io --offer examples/offer.yaml --first-name Priya --segment fintech
+```
+
+Hooks come from evidence (hiring, tech stack, pricing model, news), and each one carries its
+source. Every email is linted for length, spam triggers, links, unfilled merge fields, you-vs-we
+balance and CTA, with compliance reminders.
+
+### Marketing
+
+```bash
+atlas seo https://yoursite.com/page --keyword "fraud detection api"
+atlas call content_gap --args '{"target_url":"https://you.com/p","competitor_urls":["https://a.com/p","https://b.com/p"]}'
+atlas watch https://competitor.com/pricing     # run on a schedule; reports added/removed lines
+```
+
+## Optional: the Claude layer (spends tokens)
+
+```bash
+pip install "atlas-gtm[llm]"
+ant auth login        # or set ANTHROPIC_API_KEY
+atlas deep-research "What is driving fraud-prevention spend at Indian fintechs in 2026?" --depth deep
+atlas autopilot "Find 15 Series A-C fintechs in India that fit examples/icp.yaml, score them, and draft outreach for the top 5"
+```
+
+- **Deep research.** Plans sub-questions, then investigates them in parallel with Claude's web
+  search, which returns native citations carrying the verbatim cited text. It verifies each claim
+  against the text it cites, runs gap and contradiction review with follow-up rounds, and writes a
+  report that may only cite verified evidence. The same zero-token citation audit then runs on top.
+- **Autopilot.** Claude drives *the same* Atlas tools plus server-side web search and fetch, and
+  stops at `--max-steps`.
+- **Defaults.** `claude-opus-5-5` with adaptive thinking. Cost is tuned with per-step `effort`
+  (low for verification, high for planning and writing) rather than by swapping to a weaker model.
+  Server-side refusal fallbacks are on. There is a per-run budget guard (`ATLAS_BUDGET_USD`) and
+  usage plus cost is reported for every run. Override with `ATLAS_MODEL`, `ATLAS_WORKER_MODEL` and
+  `ATLAS_FAST_MODEL`.
+
+## Configuration
+
+Copy `.env.example` to `.env`. All settings are optional.
+
+| Variable | Purpose |
+|---|---|
+| `ATLAS_WORKSPACE` | Where ledgers, reports, accounts DB and cache live (default `./workspace`) |
+| `SEARXNG_URL` / `BRAVE_API_KEY` / `TAVILY_API_KEY` / `SERPER_API_KEY` | General web search provider |
+| `GITHUB_TOKEN` | Higher GitHub search rate limits |
+| `ATLAS_SEC_CONTACT` | Enables SEC EDGAR search (e.g. `YourCo ops@yourco.com`) |
+| `HUBSPOT_ACCESS_TOKEN` | Enables `crm_push_hubspot` |
+| `ATLAS_RESPECT_ROBOTS`, `ATLAS_PER_HOST_DELAY`, `ATLAS_CACHE_TTL` | Crawl politeness and caching |
+| `ANTHROPIC_API_KEY`, `ATLAS_MODEL`, `ATLAS_BUDGET_USD` | Optional Claude layer |
+
+## Project layout
+
+```
+atlas_gtm/
+  tools.py          agent-facing tool catalog (the 28 tools)
+  registry.py       one registry -> MCP server, CLI, JSON schemas; errors returned as data
+  mcp_server.py     MCP stdio server (mcp SDK 1.x and 2.x)
+  cli.py            `atlas` command
+  http.py           polite fetcher: robots.txt, per-host rate limit, size cap, disk cache
+  extract.py        HTML -> text/markdown, metadata, links, contacts, JSON-LD
+  search/           keyless + configured search providers
+  rank.py           BM25, passage re-ranking, sentence splitting
+  research.py       evidence ledger, claim verification, citation audit, report builder
+  citations.py      source registry, URL normalization, citation validation
+  credibility.py    source credibility tiers
+  leads.py          discovery, enrichment, hiring signals, ICP scoring, export, HubSpot
+  techstack.py      ~90 technology signatures
+  outreach.py       hooks, sequences, email linter
+  seo.py            SEO audit, content gap, SERP snapshot, page monitoring
+  store.py          SQLite workspace (runs, artifacts, accounts)
+  ai/               optional Claude layer: client, deep_research, autopilot
+```
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+pytest          # fully offline: fixtures, a real MCP stdio round-trip, and a scripted fake Claude client
+ruff check .
+```
+
+## Responsible use
+
+Atlas fetches public pages slowly and respects robots.txt. It collects only role-based company
+emails. It never sends messages. You are responsible for complying with the terms of the sites and
+APIs you query, and with CAN-SPAM, GDPR/PECR and similar laws when you contact people.
+
+## Credits
+
+The design draws on ideas popularized by open-source research agents (multi-step
+plan/search/synthesize loops, perspective-driven question decomposition), by legal-research AI
+(every claim grounded in a quotable source), and by enrichment-waterfall GTM tools. All code here
+is original. Atlas is not affiliated with any of those projects or companies.
+
+## License
+
+MIT

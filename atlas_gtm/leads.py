@@ -1,0 +1,531 @@
+"""Lead generation without LLM tokens: discover -> enrich -> hiring signals -> ICP score -> export.
+
+Everything is computed from public, first-party sources (the company's own website, public
+job-board APIs, search results) with transparent rules, so every score comes with reasons.
+Only role-based emails (info@, sales@ ...) are collected; personal contact data is out of scope.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import re
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, Field
+
+from .config import get_settings
+from .extract import Page, organization_facts, parse_html, truncate
+from .http import fetcher
+from .search import search
+from .store import Workspace
+from .techstack import detect
+
+# ---------------------------------------------------------------------- domains
+_MULTI_TLD_SECOND = {"co", "com", "org", "net", "ac", "gov", "edu", "ltd", "plc"}
+NON_COMPANY_DOMAINS = {
+    "wikipedia.org", "linkedin.com", "twitter.com", "x.com", "facebook.com", "instagram.com", "youtube.com",
+    "reddit.com", "medium.com", "github.com", "quora.com", "news.ycombinator.com", "ycombinator.com",
+    "crunchbase.com", "g2.com", "capterra.com", "producthunt.com", "techcrunch.com", "forbes.com",
+    "bloomberg.com", "reuters.com", "businessinsider.com", "wsj.com", "nytimes.com", "cnbc.com",
+    "theverge.com", "wired.com", "google.com", "apple.com", "amazon.com", "microsoft.com", "gartner.com",
+    "statista.com", "news.google.com", "substack.com", "glassdoor.com", "indeed.com", "builtin.com",
+    "tracxn.com", "pitchbook.com", "zoominfo.com", "apollo.io", "owler.com", "cbinsights.com", "trustpilot.com",
+}
+
+
+def root_domain(url_or_domain: str) -> str:
+    host = urlsplit(url_or_domain if "//" in url_or_domain else "https://" + url_or_domain).netloc.lower()
+    host = host.split(":")[0].removeprefix("www.")
+    parts = host.split(".")
+    if len(parts) >= 3 and len(parts[-1]) == 2 and parts[-2] in _MULTI_TLD_SECOND:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:]) if len(parts) >= 2 else host
+
+
+# ---------------------------------------------------------------------- ICP
+class ICP(BaseModel):
+    """Ideal customer profile. Every field is optional; unknown data never counts against a lead."""
+
+    name: str = "default"
+    keywords: list[str] = Field(default_factory=list, description="Terms on the site that indicate fit")
+    negative_keywords: list[str] = Field(default_factory=list, description="Terms that disqualify")
+    tech_any: list[str] = Field(default_factory=list, description="Boost if the site uses any of these")
+    tech_none: list[str] = Field(default_factory=list, description="Disqualify if the site uses any (e.g. a competitor)")
+    countries: list[str] = Field(default_factory=list, description="Country names or ISO codes, e.g. ['IN','US']")
+    min_employees: int | None = None
+    max_employees: int | None = None
+    require_pages: list[str] = Field(default_factory=list, description="e.g. ['pricing','careers','docs']")
+    hiring_departments: list[str] = Field(default_factory=list, description="e.g. ['engineering','sales']")
+    gtm_motion: str | None = Field(None, description="'sales-led', 'product-led' or None")
+    weights: dict[str, float] = Field(
+        default_factory=lambda: {"keywords": 0.35, "hiring": 0.2, "tech": 0.15, "geo": 0.1, "size": 0.1, "pages": 0.1}
+    )
+
+
+# ---------------------------------------------------------------------- page discovery
+_PAGE_RULES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    # kind: (path fragments, anchor text fragments)
+    "pricing": (("/pricing", "/plans"), ("pricing", "plans")),
+    "careers": (("/careers", "/jobs", "/join", "/work-with-us"), ("careers", "jobs", "we're hiring", "join us", "join our team")),
+    "about": (("/about", "/company", "/team"), ("about", "our story", "company")),
+    "customers": (("/customers", "/case-studies", "/case_studies", "/stories"), ("customers", "case studies")),
+    "docs": (("/docs", "/developers", "/api", "/documentation"), ("docs", "documentation", "developers", "api reference")),
+    "blog": (("/blog", "/resources", "/insights"), ("blog",)),
+    "contact": (("/contact",), ("contact",)),
+    "security": (("/security", "/trust"), ("security", "trust center")),
+    "integrations": (("/integrations", "/marketplace", "/apps"), ("integrations",)),
+    "demo": (("/demo", "/request-demo", "/book-a-demo"), ("book a demo", "request a demo", "get a demo", "talk to sales", "contact sales")),
+    "signup": (("/signup", "/sign-up", "/register", "/start"), ("sign up", "get started free", "start free", "try for free", "start your free trial")),
+}
+_ROLE_EMAIL = re.compile(r"^(info|hello|hi|contact|sales|support|help|team|press|media|partners?|marketing|"
+                         r"business|bd|careers|jobs|hr|privacy|legal|security|billing|admin|office|enquiries|inquiries)@")
+_COUNTRY_TLDS = {"in": "IN", "uk": "GB", "de": "DE", "fr": "FR", "ca": "CA", "au": "AU", "sg": "SG", "ae": "AE",
+                 "nl": "NL", "es": "ES", "it": "IT", "se": "SE", "br": "BR", "jp": "JP", "ie": "IE", "ch": "CH",
+                 "il": "IL", "nz": "NZ", "za": "ZA", "mx": "MX", "id": "ID", "my": "MY", "ph": "PH", "pk": "PK"}
+_PHONE_PREFIX = {"+91": "IN", "+44": "GB", "+49": "DE", "+33": "FR", "+61": "AU", "+65": "SG", "+971": "AE",
+                 "+31": "NL", "+34": "ES", "+39": "IT", "+46": "SE", "+55": "BR", "+81": "JP", "+353": "IE",
+                 "+41": "CH", "+972": "IL", "+64": "NZ", "+27": "ZA", "+52": "MX", "+1": "US/CA"}
+_COUNTRY_NAMES = {"india": "IN", "united states": "US", "usa": "US", "united kingdom": "GB", "germany": "DE",
+                  "france": "FR", "canada": "CA", "australia": "AU", "singapore": "SG", "united arab emirates": "AE",
+                  "netherlands": "NL", "spain": "ES", "italy": "IT", "sweden": "SE", "brazil": "BR", "japan": "JP",
+                  "ireland": "IE", "switzerland": "CH", "israel": "IL"}
+
+
+def _find_pages(page: Page) -> dict[str, str]:
+    found: dict[str, str] = {}
+    host_root = root_domain(page.url)
+    for url, text in page.links:
+        if root_domain(url) != host_root:
+            continue
+        path, low_text = urlsplit(url).path.lower(), text.lower()
+        sub = urlsplit(url).netloc.lower().split(".")[0]
+        for kind, (paths, texts) in _PAGE_RULES.items():
+            if kind in found:
+                continue
+            if any(path == p or path.startswith(p + "/") or path.startswith(p + "-") for p in paths) \
+                    or any(t == low_text or (len(t) > 6 and t in low_text) for t in texts) \
+                    or (kind == "docs" and sub in {"docs", "developers", "developer"}):
+                found[kind] = url
+    return found
+
+
+def _employees(value) -> tuple[int | None, int | None]:
+    if value is None:
+        return None, None
+    if isinstance(value, (int, float)):
+        return int(value), int(value)
+    if isinstance(value, dict):
+        lo, hi = value.get("minValue"), value.get("maxValue")
+        return (int(lo) if lo else None), (int(hi) if hi else None)
+    nums = [int(n.replace(",", "")) for n in re.findall(r"\d[\d,]*", str(value))]
+    if not nums:
+        return None, None
+    return min(nums), max(nums)
+
+
+def _country_hints(domain: str, facts: dict, phones: list[str], text: str) -> list[str]:
+    hints: list[str] = []
+    tld = domain.rsplit(".", 1)[-1]
+    if tld in _COUNTRY_TLDS:
+        hints.append(_COUNTRY_TLDS[tld])
+    addr = facts.get("address")
+    addr_text = str(addr).lower() if addr else ""
+    for name, code in _COUNTRY_NAMES.items():
+        if name in addr_text:
+            hints.append(code)
+    for phone in phones:
+        p = phone.replace(" ", "")
+        for prefix in sorted(_PHONE_PREFIX, key=len, reverse=True):
+            if p.startswith(prefix):
+                hints.append(_PHONE_PREFIX[prefix])
+                break
+    tail = text[-3000:].lower()  # footers often carry the registered address
+    for name, code in _COUNTRY_NAMES.items():
+        if re.search(rf"\b{name}\b", tail):
+            hints.append(code)
+    return list(dict.fromkeys(hints))
+
+
+def _pricing_signals(text: str) -> dict:
+    low = text.lower()
+    prices = re.findall(r"[$€£₹]\s?\d[\d,]*(?:\.\d+)?(?:\s?/\s?(?:mo|month|user|seat|yr|year))?", text)
+    return {
+        "free_plan": bool(re.search(r"\bfree (plan|tier|forever)\b|\$0\b", low)),
+        "free_trial": "free trial" in low or "try free" in low,
+        "contact_sales": any(k in low for k in ("contact sales", "talk to sales", "custom pricing", "contact us for pricing")),
+        "per_seat": any(k in low for k in ("per user", "per seat", "/user", "/seat")),
+        "usage_based": any(k in low for k in ("per request", "per api call", "usage-based", "pay as you go", "per transaction")),
+        "enterprise_tier": "enterprise" in low,
+        "price_points": list(dict.fromkeys(p.strip() for p in prices))[:8],
+    }
+
+
+# ---------------------------------------------------------------------- hiring signals
+_ATS_PATTERNS = {
+    "greenhouse": re.compile(r"(?:boards|job-boards)\.greenhouse\.io/(?:embed/job_board\?for=)?([A-Za-z0-9_-]+)"),
+    "lever": re.compile(r"jobs\.lever\.co/([A-Za-z0-9_.-]+)"),
+    "ashby": re.compile(r"jobs\.ashbyhq\.com/([A-Za-z0-9_.%-]+)"),
+    "workable": re.compile(r"apply\.workable\.com/([A-Za-z0-9_-]+)"),
+}
+_DEPARTMENTS = {
+    "engineering": ("engineer", "developer", "devops", "sre", "architect", "backend", "frontend", "full stack", "mobile", "qa", "platform"),
+    "data/ai": ("data", "machine learning", "ml ", "ai ", "analytics", "scientist"),
+    "sales": ("account executive", "sales", "sdr", "bdr", "business development", "account manager", "partnership"),
+    "marketing": ("marketing", "growth", "content", "seo", "brand", "demand gen", "communications", "pr "),
+    "customer success": ("customer success", "support", "implementation", "onboarding", "solutions engineer", "customer experience"),
+    "product": ("product manager", "product owner", "head of product", "product lead"),
+    "design": ("designer", "ux", "ui ", "design"),
+    "finance": ("finance", "accountant", "controller", "fp&a", "treasury"),
+    "people": ("recruit", "talent", "people", "hr ", "human resources"),
+    "legal/compliance": ("legal", "counsel", "compliance", "risk", "privacy"),
+    "security": ("security",),
+    "operations": ("operations", "revops", "revenue operations", "bizops", "supply chain"),
+}
+
+
+def _department(title: str) -> str:
+    t = f" {title.lower()} "
+    for dept, keys in _DEPARTMENTS.items():
+        if any(k in t for k in keys):
+            return dept
+    return "other"
+
+
+def _ats_jobs(ats: str, token: str) -> list[dict]:
+    try:
+        return _ats_jobs_unsafe(ats, token)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return []
+
+
+def _ats_jobs_unsafe(ats: str, token: str) -> list[dict]:
+    f = _ApiFetcher()
+    jobs: list[dict] = []
+    if ats == "greenhouse":
+        r = f.get(f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs", check_robots=False)
+        if r.ok:
+            for j in r.json().get("jobs", []):
+                jobs.append({"title": j.get("title", ""), "location": (j.get("location") or {}).get("name"),
+                             "url": j.get("absolute_url"), "updated": j.get("updated_at")})
+    elif ats == "lever":
+        r = f.get(f"https://api.lever.co/v0/postings/{token}", params={"mode": "json"}, check_robots=False)
+        if r.ok:
+            for j in r.json():
+                cats = j.get("categories") or {}
+                jobs.append({"title": j.get("text", ""), "location": cats.get("location"), "team": cats.get("team"),
+                             "url": j.get("hostedUrl"), "updated": j.get("createdAt")})
+    elif ats == "ashby":
+        r = f.get(f"https://api.ashbyhq.com/posting-api/job-board/{token}", check_robots=False)
+        if r.ok:
+            for j in r.json().get("jobs", []):
+                jobs.append({"title": j.get("title", ""), "location": j.get("location"), "team": j.get("department") or j.get("team"),
+                             "url": j.get("jobUrl"), "updated": j.get("publishedAt"), "remote": j.get("isRemote")})
+    elif ats == "workable":
+        r = f.get(f"https://apply.workable.com/api/v1/widget/accounts/{token}", check_robots=False)
+        if r.ok:
+            for j in r.json().get("jobs", []):
+                jobs.append({"title": j.get("title", ""), "location": j.get("city") or j.get("country"),
+                             "team": j.get("department"), "url": j.get("url"), "updated": j.get("published_on")})
+    return jobs
+
+
+def hiring_signals(domain: str, html_hint: str = "", guess: bool = True) -> dict:
+    """Open roles from public ATS job-board APIs (Greenhouse, Lever, Ashby, Workable)."""
+    domain = root_domain(domain)
+    boards: list[tuple[str, str, str]] = []  # (ats, token, matched_by)
+    for ats, pattern in _ATS_PATTERNS.items():
+        for token in dict.fromkeys(pattern.findall(html_hint or "")):
+            boards.append((ats, token, "link-on-site"))
+    if not boards and guess:
+        token = domain.split(".")[0]
+        boards = [(ats, token, "guessed-token") for ats in ("greenhouse", "lever", "ashby")]
+    jobs: list[dict] = []
+    used = None
+    for ats, token, matched_by in boards:
+        found = _ats_jobs(ats, token)
+        # A link on the site is authoritative; for guessed tokens keep the largest board.
+        if found and len(found) > len(jobs):
+            jobs, used = found, {"ats": ats, "token": token, "matched_by": matched_by}
+            if matched_by == "link-on-site":
+                break
+    if not jobs:
+        return {"domain": domain, "open_roles": 0, "ats": None,
+                "note": "no public ATS board found (company may use another ATS or not be hiring)"}
+    by_dept = Counter(_department(j["title"]) for j in jobs)
+    locations = Counter(str(j.get("location")) for j in jobs if j.get("location"))
+    signals = []
+    if by_dept.get("sales", 0) >= 3:
+        signals.append(f"scaling sales team ({by_dept['sales']} open sales roles)")
+    if by_dept.get("marketing", 0) >= 2:
+        signals.append(f"investing in marketing ({by_dept['marketing']} roles)")
+    if by_dept.get("engineering", 0) >= 5:
+        signals.append(f"engineering growth ({by_dept['engineering']} roles)")
+    if any("revops" in j["title"].lower() or "revenue operations" in j["title"].lower() for j in jobs):
+        signals.append("hiring RevOps (GTM tooling decisions likely)")
+    if any(re.search(r"\b(first|founding)\b", j["title"].lower()) for j in jobs):
+        signals.append("founding/first-of-function hire (new team being built)")
+    return {
+        "domain": domain,
+        "open_roles": len(jobs),
+        **used,
+        "by_department": dict(by_dept.most_common()),
+        "top_locations": dict(locations.most_common(5)),
+        "signals": signals,
+        "sample_titles": [j["title"] for j in jobs[:15]],
+    }
+
+
+class _ApiFetcher:
+    """Job-board APIs are documented public JSON endpoints and can be large (descriptions)."""
+
+    def get(self, url: str, params: dict | None = None, check_robots: bool = False):
+        return fetcher().get(url, params=params, check_robots=False, max_bytes=40_000_000)
+
+
+# ---------------------------------------------------------------------- enrichment
+def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True, save: bool = True) -> dict:
+    domain = root_domain(domain)
+    f = fetcher()
+    home = f.get(f"https://{domain}")
+    if not home.ok:
+        home = f.get(f"https://www.{domain}")
+    if not home.ok:
+        return {"domain": domain, "ok": False, "error": home.error}
+    page = parse_html(home.text, home.url)
+    pages = _find_pages(page)
+
+    extra_html = [home.text]
+    texts = {"home": page.text}
+    priority = [k for k in ("about", "pricing", "careers", "customers") if k in pages][:max_pages]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for kind, resp in zip(priority, pool.map(lambda k: f.get(pages[k]), priority)):
+            if resp.ok:
+                sub = parse_html(resp.text, resp.url)
+                texts[kind] = sub.text
+                extra_html.append(resp.text)
+                page.emails.extend(e for e in sub.emails if e not in page.emails)
+                page.phones.extend(p for p in sub.phones if p not in page.phones)
+                for k, v in sub.socials.items():
+                    page.socials.setdefault(k, v)
+
+    facts = organization_facts(page)
+    all_html = "\n".join(extra_html)
+    tech = detect(all_html, home.headers, page.generator)
+    lo, hi = _employees(facts.get("numberOfEmployees"))
+    gtm = []
+    if "demo" in pages or "contact sales" in all_html.lower():
+        gtm.append("sales-led")
+    if "signup" in pages or re.search(r"start (your )?free|sign up free|try (it )?free", all_html.lower()):
+        gtm.append("product-led")
+    profile = {
+        "ok": True,
+        "domain": domain,
+        "url": home.url,
+        "name": facts.get("name") or page.site_name or re.split(r"\s[|\-–—:]\s", page.title)[0].strip() or domain,
+        "title": page.title,
+        "description": page.description or (facts.get("description") or ""),
+        "facts": {k: v for k, v in facts.items() if k in ("legalName", "foundingDate", "numberOfEmployees", "address", "founder")},
+        "employees": {"min": lo, "max": hi} if lo or hi else None,
+        "country_hints": _country_hints(domain, facts, page.phones, texts.get("about", "") + page.text),
+        "gtm_motion": gtm or ["unknown"],
+        "pages": pages,
+        "pricing": _pricing_signals(texts["pricing"]) if "pricing" in texts else None,
+        "tech": tech,
+        "socials": page.socials,
+        "role_emails": [e for e in page.emails if _ROLE_EMAIL.match(e)][:6],
+        "phones": page.phones[:3],
+        "headings": [h for _, h in page.headings[:12]],
+        "text_sample": truncate(page.text, 1500),
+    }
+    if include_hiring:
+        profile["hiring"] = hiring_signals(domain, html_hint=all_html)
+    if save:
+        Workspace(get_settings().workspace).upsert_account(domain, profile["name"], profile)
+    return profile
+
+
+# ---------------------------------------------------------------------- scoring
+def _contains(text: str, term: str) -> bool:
+    return re.search(rf"(?<![a-z0-9]){re.escape(term.lower())}(?![a-z0-9])", text) is not None
+
+
+def score_company(profile: dict, icp: ICP) -> dict:
+    if not profile.get("ok", True):
+        return {"domain": profile.get("domain"), "score": 0, "tier": "D", "reasons": ["enrichment failed"], "missing_data": []}
+    corpus = " ".join([
+        profile.get("title", ""), profile.get("description", ""), " ".join(profile.get("headings", [])),
+        profile.get("text_sample", ""),
+    ]).lower()
+    tech_names = {t["name"].lower() for t in profile.get("tech", [])}
+    comps: dict[str, float] = {}
+    reasons: list[str] = []
+    missing: list[str] = []
+    disqualified: list[str] = []
+
+    if icp.keywords:
+        hits = [k for k in icp.keywords if _contains(corpus, k)]
+        comps["keywords"] = min(1.0, len(hits) / max(1, min(3, len(icp.keywords))))
+        reasons.append(f"keywords matched: {hits}" if hits else "no ICP keywords found on site")
+    neg = [k for k in icp.negative_keywords if _contains(corpus, k)]
+    if neg:
+        disqualified.append(f"negative keywords: {neg}")
+
+    if icp.tech_any:
+        hits = [t for t in icp.tech_any if t.lower() in tech_names]
+        comps["tech"] = 1.0 if hits else 0.0
+        reasons.append(f"uses {hits}" if hits else f"none of {icp.tech_any} detected")
+    bad_tech = [t for t in icp.tech_none if t.lower() in tech_names]
+    if bad_tech:
+        disqualified.append(f"uses excluded tech {bad_tech}")
+
+    if icp.countries:
+        hints = set(profile.get("country_hints") or [])
+        wanted = {c.upper() for c in icp.countries}
+        if "US" in wanted or "CA" in wanted:
+            wanted.add("US/CA")
+        if hints:
+            comps["geo"] = 1.0 if hints & wanted else 0.0
+            reasons.append(f"location hints {sorted(hints)}")
+        else:
+            missing.append("location")
+
+    if icp.min_employees or icp.max_employees:
+        emp = profile.get("employees")
+        if emp:
+            lo, hi = emp.get("min") or emp.get("max"), emp.get("max") or emp.get("min")
+            ok = (icp.min_employees is None or hi >= icp.min_employees) and (icp.max_employees is None or lo <= icp.max_employees)
+            comps["size"] = 1.0 if ok else 0.0
+            reasons.append(f"employees {lo}-{hi}")
+        else:
+            missing.append("employee count")
+
+    if icp.require_pages:
+        have = [p for p in icp.require_pages if p in (profile.get("pages") or {})]
+        comps["pages"] = len(have) / len(icp.require_pages)
+        reasons.append(f"has pages {have}")
+
+    hiring = profile.get("hiring")
+    if icp.hiring_departments:
+        if hiring and hiring.get("open_roles"):
+            by = hiring.get("by_department", {})
+            n = sum(v for k, v in by.items() if any(d.lower() in k for d in icp.hiring_departments))
+            comps["hiring"] = min(1.0, n / 5)
+            reasons.append(f"{n} open roles in {icp.hiring_departments} ({hiring.get('open_roles')} total)")
+        elif hiring is not None:
+            comps["hiring"] = 0.0
+            reasons.append("no open roles found on public ATS boards")
+        else:
+            missing.append("hiring data")
+
+    if icp.gtm_motion:
+        motion = profile.get("gtm_motion") or []
+        if "unknown" not in motion:
+            comps["gtm"] = 1.0 if icp.gtm_motion in motion else 0.3
+            reasons.append(f"GTM motion {motion}")
+
+    weights = {**{"gtm": 0.1}, **icp.weights}
+    total_w = sum(weights.get(k, 0.1) for k in comps)
+    score = round(100 * sum(weights.get(k, 0.1) * v for k, v in comps.items()) / total_w) if total_w else 0
+    tier = "X" if disqualified else "A" if score >= 75 else "B" if score >= 55 else "C" if score >= 35 else "D"
+    result = {
+        "domain": profile.get("domain"),
+        "name": profile.get("name"),
+        "score": score,
+        "tier": tier,
+        "components": {k: round(v, 2) for k, v in comps.items()},
+        "reasons": reasons,
+        "disqualified": disqualified,
+        "missing_data": missing,
+        "signals": (hiring or {}).get("signals", []),
+    }
+    try:
+        Workspace(get_settings().workspace).upsert_account(
+            profile["domain"], profile.get("name") or profile["domain"], profile, score=score, tier=tier)
+    except (KeyError, OSError):
+        pass
+    return result
+
+
+# ---------------------------------------------------------------------- discovery + export
+def discover_companies(query: str, sources: list[str] | None = None, limit: int = 20,
+                       exclude_domains: list[str] | None = None) -> dict:
+    sr = search(query, sources or ["web", "hackernews", "github"], limit=min(20, max(limit, 8)))
+    skip = NON_COMPANY_DOMAINS | {root_domain(d) for d in (exclude_domains or [])}
+    seen: dict[str, dict] = {}
+    for r in sr["results"]:
+        url = (r.get("extra") or {}).get("homepage") or r["url"]
+        dom = root_domain(url)
+        if not dom or "." not in dom or dom in skip or dom in seen:
+            continue
+        seen[dom] = {"domain": dom, "name_hint": r.get("title", "")[:100], "found_via": r.get("source"),
+                     "evidence": {"url": r["url"], "snippet": (r.get("snippet") or "")[:240]}}
+        if len(seen) >= limit:
+            break
+    return {"query": query, "candidates": list(seen.values()), "search_errors": sr["errors"],
+            "next": "enrich_company(domain) for promising candidates, then score_company"}
+
+
+EXPORT_COLUMNS = ["domain", "name", "score", "tier", "country", "employees", "gtm_motion", "open_roles",
+                  "hiring_signals", "tech", "linkedin", "role_emails", "url", "description"]
+
+
+def export_accounts(min_score: float = 0, fmt: str = "csv", path: str | None = None) -> dict:
+    ws = Workspace(get_settings().workspace)
+    rows = []
+    for acc in ws.list_accounts(limit=10_000):
+        if (acc.get("score") or 0) < min_score:
+            continue
+        full = ws.get_account(acc["domain"]) or {}
+        p = full.get("data", {})
+        emp = p.get("employees") or {}
+        rows.append({
+            "domain": acc["domain"], "name": acc["name"], "score": acc.get("score"), "tier": acc.get("tier"),
+            "country": ",".join(p.get("country_hints") or []),
+            "employees": f"{emp.get('min')}-{emp.get('max')}" if emp else "",
+            "gtm_motion": ",".join(p.get("gtm_motion") or []),
+            "open_roles": (p.get("hiring") or {}).get("open_roles", ""),
+            "hiring_signals": "; ".join((p.get("hiring") or {}).get("signals", [])),
+            "tech": ", ".join(t["name"] for t in p.get("tech", [])),
+            "linkedin": (p.get("socials") or {}).get("linkedin", ""),
+            "role_emails": ", ".join(p.get("role_emails") or []),
+            "url": p.get("url", ""), "description": (p.get("description") or "")[:300],
+        })
+    out_path = path or str(ws.root / f"accounts.{fmt}")
+    if fmt == "csv":
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=EXPORT_COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+        with open(out_path, "w", newline="") as fh:
+            fh.write(buf.getvalue())
+    else:
+        import json
+
+        with open(out_path, "w") as fh:
+            json.dump(rows, fh, indent=2)
+    return {"path": out_path, "rows": len(rows)}
+
+
+def push_to_hubspot(domains: list[str]) -> dict:
+    """Create/update companies in HubSpot (CRM v3). Requires HUBSPOT_ACCESS_TOKEN (private app token)."""
+    import httpx
+
+    token = get_settings().hubspot_token
+    if not token:
+        return {"ok": False, "error": "HUBSPOT_ACCESS_TOKEN not set"}
+    ws = Workspace(get_settings().workspace)
+    results = []
+    with httpx.Client(timeout=20, headers={"Authorization": f"Bearer {token}"}) as client:
+        for d in domains:
+            acc = ws.get_account(root_domain(d))
+            if not acc:
+                results.append({"domain": d, "ok": False, "error": "not enriched yet"})
+                continue
+            props = {"name": acc["name"], "domain": acc["domain"], "description": (acc["data"].get("description") or "")[:1000]}
+            r = client.post("https://api.hubapi.com/crm/v3/objects/companies", json={"properties": props})
+            results.append({"domain": d, "ok": r.status_code < 300, "status": r.status_code,
+                            **({"id": r.json().get("id")} if r.status_code < 300 else {"error": r.text[:200]})})
+    return {"ok": all(r["ok"] for r in results), "results": results}

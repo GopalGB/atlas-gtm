@@ -1,0 +1,12 @@
+# Free, self-hosted general web search for Atlas:  docker compose up -d searxng
+# then: export SEARXNG_URL=http://localhost:8080
+services:
+  searxng:
+    image: searxng/searxng:latest
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./deploy/searxng/settings.yml:/etc/searxng/settings.yml:ro
+    environment:
+      - SEARXNG_BASE_URL=http://localhost:8080/
+    restart: unless-stopped

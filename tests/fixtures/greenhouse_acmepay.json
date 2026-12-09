@@ -1,0 +1,8 @@
+{"jobs": [
+ {"title": "Senior Backend Engineer", "location": {"name": "Bengaluru"}, "absolute_url": "https://boards.greenhouse.io/acmepay/jobs/1", "updated_at": "2026-11-20"},
+ {"title": "Account Executive, Enterprise", "location": {"name": "Mumbai"}, "absolute_url": "https://boards.greenhouse.io/acmepay/jobs/2", "updated_at": "2026-11-21"},
+ {"title": "Sales Development Representative", "location": {"name": "Bengaluru"}, "absolute_url": "https://boards.greenhouse.io/acmepay/jobs/3", "updated_at": "2026-11-22"},
+ {"title": "Sales Development Representative", "location": {"name": "Remote"}, "absolute_url": "https://boards.greenhouse.io/acmepay/jobs/4", "updated_at": "2026-11-22"},
+ {"title": "Revenue Operations Manager", "location": {"name": "Bengaluru"}, "absolute_url": "https://boards.greenhouse.io/acmepay/jobs/5", "updated_at": "2026-11-23"},
+ {"title": "Machine Learning Engineer, Fraud", "location": {"name": "Bengaluru"}, "absolute_url": "https://boards.greenhouse.io/acmepay/jobs/6", "updated_at": "2026-11-23"}
+]}

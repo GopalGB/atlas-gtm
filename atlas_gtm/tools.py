@@ -1,0 +1,447 @@
+"""The agent-facing tool catalog. Zero LLM tokens: every tool here is deterministic code.
+
+Descriptions are written for AI agents: what the tool does, when to use it, and what to call
+next. Outputs are compact JSON (bounded with limit / max_chars) to save the caller's context.
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from . import leads as _leads
+from . import outreach as _outreach
+from . import research as _research
+from . import seo as _seo
+from .config import get_settings
+from .credibility import score_source
+from .extract import parse_html, truncate
+from .http import fetcher
+from .leads import ICP, root_domain
+from .outreach import Offer
+from .registry import tool
+from .search import configured_web_provider
+from .search import search as _search
+from .store import Workspace
+from .techstack import detect
+
+
+def _ws() -> Workspace:
+    return Workspace(get_settings().workspace)
+
+
+# =============================================================================== research
+@tool("research")
+def web_search(query: str, sources: list[str] | None = None, limit: int = 8) -> dict:
+    """Search multiple sources in parallel and return de-duplicated results (title, url, snippet, date).
+
+    Sources: 'web' (your configured SearXNG/Brave/Tavily/Serper), 'news', 'hackernews', 'github',
+    'openalex', 'arxiv', 'crossref', 'wikipedia', 'sec' (US filings), or groups 'academic', 'market', 'dev'.
+    If your agent already has its own web search, use it and pass the URLs to research_gather instead.
+
+    Args:
+        query: What to search for.
+        sources: Source names or groups. Default ['web', 'news'].
+        limit: Max results per source (1-20).
+    """
+    return _search(query, sources, max(1, min(limit, 20)))
+
+
+@tool("research")
+def fetch_page(url: str, max_chars: int = 6000, format: Literal["markdown", "text"] = "markdown",
+               include_links: bool = False) -> dict:
+    """Fetch a web page (robots.txt respected, cached 24h) and return clean readable content plus metadata.
+
+    Args:
+        url: Page URL.
+        max_chars: Truncate content to this many characters to save context.
+        format: 'markdown' keeps headings/lists; 'text' is plain.
+        include_links: Also return up to 40 links found on the page.
+    """
+    resp = fetcher().get(url)
+    if not resp.ok:
+        return {"url": url, "ok": False, "error": resp.error}
+    page = parse_html(resp.text, resp.url)
+    out = {
+        "url": resp.url,
+        "ok": True,
+        "title": page.title,
+        "description": page.description,
+        "word_count": page.word_count,
+        "credibility": dict(zip(("score", "tier"), score_source(resp.url))),
+        "content": truncate(page.markdown if format == "markdown" else page.text, max_chars),
+    }
+    if include_links:
+        out["links"] = [{"url": u, "text": t} for u, t in page.links[:40]]
+    return out
+
+
+@tool("research")
+def research_gather(question: str, urls: list[str] | None = None, sources: list[str] | None = None,
+                    max_sources: int = 8, quotes_per_source: int = 3, ledger_id: str | None = None,
+                    focus_terms: list[str] | None = None) -> dict:
+    """Build a citation-ready evidence ledger: fetch sources, extract the most relevant VERBATIM sentences.
+
+    Every quote is copied exactly from a fetched page and tagged with a source id + credibility tier, so
+    anything you write on top of it can be cited as [source_id] and audited. Call repeatedly with the
+    same ledger_id to add follow-up questions or more URLs. Reports corroboration across sources and
+    possible numeric conflicts.
+
+    Args:
+        question: The research question (drives sentence ranking).
+        urls: URLs to read (e.g. from your own web search). If omitted, Atlas searches `sources`.
+        sources: Search sources when urls is omitted. Default ['web', 'news', 'wikipedia'].
+        max_sources: Max pages to fetch.
+        quotes_per_source: Max quotes kept per page.
+        ledger_id: Existing ledger to extend.
+        focus_terms: Extra terms to weight (entities, metrics, synonyms).
+    """
+    return _research.gather(question, urls, sources, max(1, min(max_sources, 20)),
+                            max(1, min(quotes_per_source, 8)), ledger_id, focus_terms)
+
+
+@tool("research", network=False)
+def research_ledger(ledger_id: str, max_evidence: int = 60) -> dict:
+    """Read back an evidence ledger (sources + quotes) created by research_gather.
+
+    Args:
+        ledger_id: Ledger id returned by research_gather.
+        max_evidence: Max quotes to return.
+    """
+    d = _research.Ledger.load(ledger_id).to_dict()
+    d["evidence"] = d["evidence"][:max_evidence]
+    return d
+
+
+@tool("research", network=False)
+def research_verify_claims(claims: list[str], ledger_id: str) -> dict:
+    """Check claims against the ledger's verbatim quotes (lexical overlap + number matching, no LLM).
+
+    Returns supported / partial / unsupported per claim with the closest quote. Use it before you
+    present findings; rewrite or drop anything 'unsupported'.
+
+    Args:
+        claims: Sentences you intend to state as fact.
+        ledger_id: Ledger to check against.
+    """
+    return _research.verify_claims(claims, ledger_id)
+
+
+@tool("research", network=False)
+def research_check_citations(markdown: str, ledger_id: str) -> dict:
+    """Audit a markdown draft that cites sources as [n]: flags unknown ids, sentences not supported by
+    the sources they cite, and uncited sentences containing figures.
+
+    Args:
+        markdown: Your draft, citing ledger source ids like [1] or [2, 5].
+        ledger_id: Ledger the ids refer to.
+    """
+    return _research.check_citations(markdown, ledger_id)
+
+
+@tool("research", network=False)
+def research_build_report(title: str, markdown: str, ledger_id: str) -> dict:
+    """Finalize a cited report: removes invalid [n] markers, appends a bibliography with credibility tiers
+    and a citation audit, and saves it to the workspace. Returns the file path and audit.
+
+    Args:
+        title: Report title.
+        markdown: Report body citing ledger source ids as [n].
+        ledger_id: Ledger the ids refer to.
+    """
+    return _research.build_report(title, markdown, ledger_id)
+
+
+@tool("research", network=False)
+def source_credibility(urls: list[str]) -> dict:
+    """Score sources by domain tier (official/government, academic, tier-1 news, industry research,
+    reference, general web, community). Transparent heuristic - use it to weigh conflicting evidence.
+
+    Args:
+        urls: URLs to score.
+    """
+    return {"sources": [{"url": u, **dict(zip(("score", "tier"), score_source(u)))} for u in urls]}
+
+
+# =============================================================================== leads
+@tool("leads")
+def discover_companies(query: str, sources: list[str] | None = None, limit: int = 20,
+                       exclude_domains: list[str] | None = None) -> dict:
+    """Find candidate company domains for a market/ICP query (filters out media, social and directories).
+
+    Example query: 'fraud detection API for fintech startups India'. Follow with enrich_company.
+
+    Args:
+        query: Market / category / ICP description to search for.
+        sources: Default ['web', 'hackernews', 'github'].
+        limit: Max candidate domains.
+        exclude_domains: Domains to skip (existing customers, competitors).
+    """
+    return _leads.discover_companies(query, sources, max(1, min(limit, 50)), exclude_domains)
+
+
+@tool("leads")
+def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True) -> dict:
+    """Build a company profile from its own website + public job boards: name, description, location hints,
+    employee range (if published), GTM motion (sales-led / product-led), pricing signals, tech stack,
+    key pages, socials, role-based emails, and hiring signals. Saved to the workspace for scoring/export.
+
+    Args:
+        domain: Company domain or URL, e.g. 'acme.com'.
+        max_pages: Extra pages to read (about, pricing, careers, customers).
+        include_hiring: Query public ATS boards (Greenhouse, Lever, Ashby, Workable) for open roles.
+    """
+    return _leads.enrich_company(domain, max(0, min(max_pages, 6)), include_hiring)
+
+
+@tool("leads")
+def hiring_signals(domain: str) -> dict:
+    """Open roles by department from public ATS job boards, plus derived buying signals
+    (e.g. 'scaling sales team', 'hiring RevOps').
+
+    Args:
+        domain: Company domain.
+    """
+    f = fetcher()
+    home = f.get(f"https://{root_domain(domain)}")
+    html = home.text if home.ok else ""
+    if home.ok:  # ATS links usually live on the careers page
+        careers = _leads._find_pages(parse_html(home.text, home.url)).get("careers")
+        if careers and (resp := f.get(careers)).ok:
+            html += "\n" + resp.text
+    return _leads.hiring_signals(domain, html_hint=html)
+
+
+@tool("leads")
+def detect_tech_stack(url: str) -> dict:
+    """Detect technologies a site uses (analytics, CRM/marketing automation, chat, CMS, payments, CDN, ATS,
+    ABM tools...) from its HTML and headers. Good for technographic targeting.
+
+    Args:
+        url: Site URL or domain.
+    """
+    resp = fetcher().get(url if "//" in url else f"https://{url}")
+    if not resp.ok:
+        return {"url": url, "ok": False, "error": resp.error}
+    page = parse_html(resp.text, resp.url)
+    return {"url": resp.url, "ok": True, "tech": detect(resp.text, resp.headers, page.generator)}
+
+
+@tool("leads")
+def score_company(domain: str, icp: ICP) -> dict:
+    """Score a company against an ICP with transparent rules (0-100, tier A/B/C/D, X = disqualified),
+    listing reasons and missing data. Uses the saved enrichment, enriching first if needed.
+
+    Args:
+        domain: Company domain.
+        icp: Ideal customer profile (keywords, tech_any, tech_none, countries, employee range,
+            require_pages, hiring_departments, gtm_motion, weights).
+    """
+    acc = _ws().get_account(root_domain(domain))
+    profile = acc["data"] if acc else _leads.enrich_company(domain)
+    return _leads.score_company(profile, icp)
+
+
+@tool("leads", network=False)
+def score_accounts(icp: ICP, domains: list[str] | None = None) -> dict:
+    """Re-score already-enriched accounts in the workspace against an ICP (offline, instant). Returns a ranked list.
+
+    Args:
+        icp: Ideal customer profile.
+        domains: Limit to these domains (default: all enriched accounts).
+    """
+    ws = _ws()
+    targets = [root_domain(d) for d in domains] if domains else [a["domain"] for a in ws.list_accounts(10_000)]
+    scored = []
+    for d in targets:
+        acc = ws.get_account(d)
+        if acc:
+            r = _leads.score_company(acc["data"], icp)
+            scored.append({k: r[k] for k in ("domain", "name", "score", "tier", "reasons", "disqualified")})
+    scored.sort(key=lambda r: r["score"], reverse=True)
+    return {"count": len(scored), "accounts": scored}
+
+
+@tool("leads", network=False)
+def list_accounts(min_score: float = 0, limit: int = 50) -> dict:
+    """List enriched accounts saved in the workspace (CRM-lite), highest score first.
+
+    Args:
+        min_score: Only accounts with at least this score.
+        limit: Max rows.
+    """
+    rows = [a for a in _ws().list_accounts(limit=10_000) if (a.get("score") or 0) >= min_score]
+    return {"count": len(rows), "accounts": rows[:limit]}
+
+
+@tool("leads", network=False)
+def export_accounts(min_score: float = 0, format: Literal["csv", "json"] = "csv", path: str | None = None) -> dict:
+    """Export enriched/scored accounts to CSV or JSON (for CRM import or spreadsheets).
+
+    Args:
+        min_score: Only export accounts with at least this score.
+        format: 'csv' or 'json'.
+        path: Output path (default: workspace/accounts.<format>).
+    """
+    return _leads.export_accounts(min_score, format, path)
+
+
+@tool("leads", side_effects=True)
+def crm_push_hubspot(domains: list[str]) -> dict:
+    """Create companies in HubSpot from enriched accounts (needs HUBSPOT_ACCESS_TOKEN). Ask the user before calling.
+
+    Args:
+        domains: Enriched account domains to push.
+    """
+    return _leads.push_to_hubspot(domains)
+
+
+# =============================================================================== sales
+@tool("sales")
+def company_news(company: str, limit: int = 8) -> dict:
+    """Recent news and Hacker News mentions for a company - trigger events (funding, launches, hires, layoffs).
+
+    Args:
+        company: Company name (quotes are added automatically).
+        limit: Max results per source.
+    """
+    return _search(f'"{company}"', ["news", "hackernews"], max(1, min(limit, 20)))
+
+
+@tool("sales")
+def outreach_hooks(domain: str, include_news: bool = True) -> dict:
+    """Evidence-backed personalization hooks for a company (hiring, tech stack, pricing model, news),
+    each with where it came from. Enriches the company first if needed.
+
+    Args:
+        domain: Company domain.
+        include_news: Also look up recent news headlines.
+    """
+    acc = _ws().get_account(root_domain(domain))
+    profile = acc["data"] if acc else _leads.enrich_company(domain)
+    news = _search(f'"{profile.get("name") or domain}"', ["news"], 5)["results"] if include_news else None
+    return {"domain": profile.get("domain"), "hooks": _outreach.personalization_hooks(profile, news)}
+
+
+@tool("sales")
+def outreach_sequence(domain: str, offer: Offer, sequence: Literal["cold_4_step", "trigger_based", "linkedin_connect"] = "cold_4_step",
+                      first_name: str = "", segment: str = "", pain: str = "") -> dict:
+    """Draft a multi-step outreach sequence for an account from templates + evidence-backed hooks, with a lint
+    score per email. Drafts only (nothing is sent) - refine the wording with your own model if you like.
+
+    Args:
+        domain: Target company domain.
+        offer: What you sell (product, value_prop, proof_point, cta, sender_name, sender_company).
+        sequence: Template: 'cold_4_step', 'trigger_based' or 'linkedin_connect'.
+        first_name: Prospect first name (left as a merge field if empty).
+        segment: How you describe their segment, e.g. 'fintech'.
+        pain: The pain your product solves, in their words.
+    """
+    acc = _ws().get_account(root_domain(domain))
+    profile = acc["data"] if acc else _leads.enrich_company(domain)
+    return _outreach.build_sequence(profile, offer, sequence, first_name, segment, pain)
+
+
+@tool("sales", network=False)
+def lint_email(subject: str, body: str, kind: Literal["cold", "nurture"] = "cold") -> dict:
+    """Score an email draft for deliverability and reply-rate basics: length, spam triggers, links, unfilled
+    merge fields, you-vs-we focus, CTA, caps; plus compliance reminders.
+
+    Args:
+        subject: Subject line.
+        body: Email body.
+        kind: 'cold' or 'nurture'.
+    """
+    return _outreach.lint_email(subject, body, kind)
+
+
+# =============================================================================== marketing
+@tool("marketing")
+def seo_audit(url: str, keyword: str | None = None) -> dict:
+    """On-page SEO audit: title/description, headings, word count, readability, structured data, links,
+    alt text, keyword placement and density, top terms; prioritized issues with fixes.
+
+    Args:
+        url: Page to audit.
+        keyword: Target keyword to check placement for.
+    """
+    return _seo.seo_audit(url, keyword)
+
+
+@tool("marketing")
+def content_gap(target_url: str, competitor_urls: list[str], min_share: float = 0.5) -> dict:
+    """Find terms/topics that most competitor pages cover but the target page doesn't, plus their H2 outlines.
+
+    Args:
+        target_url: Your page.
+        competitor_urls: Competing pages for the same topic (2-6 works best).
+        min_share: Fraction of competitors that must use a term for it to count as a gap.
+    """
+    return _seo.content_gap(target_url, competitor_urls[:8], min_share)
+
+
+@tool("marketing")
+def serp_snapshot(query: str, limit: int = 10) -> dict:
+    """Who ranks for a query right now (needs a configured web search provider) and common title terms.
+
+    Args:
+        query: Search query / keyword.
+        limit: Results to return.
+    """
+    return _seo.serp_snapshot(query, max(1, min(limit, 20)))
+
+
+@tool("marketing")
+def watch_page(url: str) -> dict:
+    """Snapshot a page and report what changed since the last snapshot (e.g. competitor pricing or messaging).
+    Call it on a schedule to monitor competitors.
+
+    Args:
+        url: Page to monitor.
+    """
+    return _seo.watch_page(url)
+
+
+# =============================================================================== workspace
+@tool("workspace", network=False)
+def save_note(title: str, content: str, kind: str = "note") -> dict:
+    """Save text (notes, drafts, briefs, plans) to the workspace so it persists across sessions.
+
+    Args:
+        title: Artifact title.
+        content: Markdown or text content.
+        kind: Free-form type, e.g. 'note', 'brief', 'battlecard', 'campaign'.
+    """
+    path = _ws().save_artifact(None, kind, title, content)
+    return {"path": str(path)}
+
+
+@tool("workspace", network=False)
+def list_artifacts(limit: int = 50) -> dict:
+    """List saved artifacts (notes, reports) in the workspace.
+
+    Args:
+        limit: Max rows.
+    """
+    return {"artifacts": _ws().list_artifacts()[:limit]}
+
+
+@tool("workspace", network=False)
+def atlas_status() -> dict:
+    """What's configured: web search provider, optional keys, workspace location, and tips. Call this first."""
+    s = get_settings()
+    web = configured_web_provider(s)
+    return {
+        "workspace": str(s.workspace.resolve()),
+        "web_search_provider": web,
+        "keyless_sources": ["news", "hackernews", "github", "openalex", "arxiv", "crossref", "wikipedia"],
+        "sec_enabled": bool(s.sec_contact),
+        "hubspot_enabled": bool(s.hubspot_token),
+        "respect_robots": s.respect_robots,
+        "tips": [
+            "Zero tokens are spent by these tools; your own model does the reasoning.",
+            "No web provider? Use your own search tool and pass URLs to research_gather / fetch_page."
+            if not web else f"General web search via {web}.",
+            "Research flow: research_gather -> write with [source_id] citations -> research_check_citations -> research_build_report.",
+            "Lead flow: discover_companies -> enrich_company -> score_company / score_accounts -> export_accounts.",
+        ],
+    }
