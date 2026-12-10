@@ -33,7 +33,15 @@ NON_COMPANY_DOMAINS = {
     "theverge.com", "wired.com", "google.com", "apple.com", "amazon.com", "microsoft.com", "gartner.com",
     "statista.com", "news.google.com", "substack.com", "glassdoor.com", "indeed.com", "builtin.com",
     "tracxn.com", "pitchbook.com", "zoominfo.com", "apollo.io", "owler.com", "cbinsights.com", "trustpilot.com",
+    # share buttons, app stores, link shorteners, developer docs
+    "whatsapp.com", "wa.me", "t.me", "telegram.org", "pinterest.com", "tiktok.com", "threads.net", "bit.ly",
+    "discord.gg", "react.dev", "npmjs.com", "pypi.org", "stackoverflow.com", "w3.org", "mozilla.org",
+    # hosting platforms: the root domain is the host, not the company
+    "vercel.app", "netlify.app", "github.io", "herokuapp.com", "pages.dev", "web.app", "firebaseapp.com",
+    "onrender.com", "fly.dev", "notion.site", "wordpress.com", "blogspot.com", "wixsite.com", "framer.website",
 }
+_SHARE_PATH = re.compile(r"/(share|sharer|intent/tweet|send\b|shareArticle)", re.I)
+MIN_GITHUB_STARS = 200  # below this a repo is usually a demo, not a company
 
 
 def root_domain(url_or_domain: str) -> str:
@@ -550,21 +558,85 @@ def score_company(profile: dict, icp: ICP) -> dict:
 
 
 # ---------------------------------------------------------------------- discovery + export
+_INSTITUTION_SUFFIX = (".gov", ".edu", ".mil", ".int", ".ac.in", ".gov.in", ".nic.in", ".gov.uk", ".ac.uk", ".edu.au")
+_ARTICLE_PATH = re.compile(r"/(blog|blogs|news|articles?|insights|resources|stories|post|posts|guides?|learn|"
+                           r"top-|best-|list-|20\d\d/)", re.I)
+_LIST_TITLE = re.compile(r"\b(top|best)\s+\d+|\b\d+\s+(best|top|leading)\b|\b(list of|companies in|startups in|"
+                         r"companies to watch|startups to watch|alternatives|vendors|providers)\b", re.I)
+
+
+def _result_kind(url: str, title: str) -> str:
+    """'company' (a site's own page), 'list' (an article naming companies) or 'skip' (institutions)."""
+    host = urlsplit(url).netloc.lower()
+    if host.endswith(_INSTITUTION_SUFFIX) or ".gov." in host:
+        return "skip"
+    path = urlsplit(url).path
+    if _LIST_TITLE.search(title or "") or _ARTICLE_PATH.search(path) or path.count("/") >= 3:
+        return "list"
+    return "company"
+
+
+def _companies_in_list(url: str, max_links: int = 25) -> list[tuple[str, str]]:
+    """Outbound company links from a list article: (domain, anchor text), in page order."""
+    resp = fetcher().get(url)
+    if not resp.ok:
+        return []
+    page = parse_html(resp.text, resp.url)
+    own = root_domain(resp.url)
+    out: dict[str, str] = {}
+    for link, text in page.links:
+        dom = root_domain(link)
+        if not dom or dom == own or dom in NON_COMPANY_DOMAINS or "." not in dom:
+            continue
+        parts = urlsplit(link)
+        if parts.netloc.lower().endswith(_INSTITUTION_SUFFIX) or _ARTICLE_PATH.search(parts.path) \
+                or _SHARE_PATH.search(parts.path + "?" + parts.query):
+            continue
+        if not text.strip() or len(text.split()) > 6:  # icons/share buttons, or citation sentences
+            continue
+        if len([seg for seg in parts.path.split("/") if seg]) > 1:  # deep links are docs/articles, not a company
+            continue
+        out.setdefault(dom, text)
+        if len(out) >= max_links:
+            break
+    return list(out.items())
+
+
 def discover_companies(query: str, sources: list[str] | None = None, limit: int = 20,
-                       exclude_domains: list[str] | None = None) -> dict:
+                       exclude_domains: list[str] | None = None, expand_lists: bool = True) -> dict:
     sr = search(query, sources or ["web", "hackernews", "github"], limit=min(20, max(limit, 8)))
     skip = NON_COMPANY_DOMAINS | {root_domain(d) for d in (exclude_domains or [])}
     seen: dict[str, dict] = {}
+    lists: list[dict] = []
     for r in sr["results"]:
         url = (r.get("extra") or {}).get("homepage") or r["url"]
         dom = root_domain(url)
         if not dom or "." not in dom or dom in skip or dom in seen:
             continue
+        extra = r.get("extra") or {}
+        if r.get("source") == "github" and (extra.get("stars") or 0) < MIN_GITHUB_STARS:
+            continue
+        kind = "company" if extra.get("homepage") else _result_kind(r["url"], r.get("title", ""))
+        if kind == "skip":
+            continue
+        if kind == "list":
+            lists.append({"url": r["url"], "title": r.get("title", "")[:120]})
+            continue
         seen[dom] = {"domain": dom, "name_hint": r.get("title", "")[:100], "found_via": r.get("source"),
                      "evidence": {"url": r["url"], "snippet": (r.get("snippet") or "")[:240]}}
-        if len(seen) >= limit:
-            break
-    return {"query": query, "candidates": list(seen.values()), "search_errors": sr["errors"],
+    if expand_lists:
+        for lst in lists[:3]:
+            if len(seen) >= limit:
+                break
+            for dom, text in _companies_in_list(lst["url"]):
+                if dom in skip or dom in seen:
+                    continue
+                seen[dom] = {"domain": dom, "name_hint": text[:100], "found_via": "list",
+                             "evidence": {"url": lst["url"], "snippet": f"listed in: {lst['title']}"}}
+                if len(seen) >= limit:
+                    break
+    return {"query": query, "candidates": list(seen.values())[:limit], "lists_read": lists[:3] if expand_lists else [],
+            "lists_found": lists, "search_errors": sr["errors"],
             "next": "enrich_company(domain) for promising candidates, then score_company"}
 
 

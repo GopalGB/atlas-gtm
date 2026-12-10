@@ -6,6 +6,8 @@ next. Outputs are compact JSON (bounded with limit / max_chars) to save the call
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Literal
 
 from . import leads as _leads
@@ -35,7 +37,7 @@ def web_search(query: str, sources: list[str] | None = None, limit: int = 8) -> 
     """Search multiple sources in parallel and return de-duplicated results (title, url, snippet, date).
 
     Sources: 'web' (your configured SearXNG/Brave/Tavily/Serper), 'news' (Google News, falls back to
-    GDELT), 'gdelt', 'hackernews', 'github', 'openalex', 'arxiv', 'crossref', 'wikipedia', 'sec' (US filings),
+    GDELT), 'gdelt', 'hackernews' (by relevance), 'hackernews_recent' (newest stories first), 'github', 'openalex', 'arxiv', 'crossref', 'wikipedia', 'sec' (US filings),
     or groups 'academic', 'market', 'dev'.
     If your agent already has its own web search, use it and pass the URLs to research_gather instead.
 
@@ -166,8 +168,10 @@ def source_credibility(urls: list[str]) -> dict:
 # =============================================================================== leads
 @tool("leads")
 def discover_companies(query: str, sources: list[str] | None = None, limit: int = 20,
-                       exclude_domains: list[str] | None = None) -> dict:
-    """Find candidate company domains for a market/ICP query (filters out media, social and directories).
+                       exclude_domains: list[str] | None = None, expand_lists: bool = True) -> dict:
+    """Find candidate company domains for a market/ICP query. Company sites in the results become candidates;
+    "top 10 X companies"-style articles are read and the companies they link to are added (with the list as
+    evidence); media, social, directories and government/education sites are skipped.
 
     Example query: 'fraud detection API for fintech startups India'. Follow with enrich_company.
 
@@ -176,8 +180,9 @@ def discover_companies(query: str, sources: list[str] | None = None, limit: int 
         sources: Default ['web', 'hackernews', 'github'].
         limit: Max candidate domains.
         exclude_domains: Domains to skip (existing customers, competitors).
+        expand_lists: Read up to 3 list articles from the results and extract the companies they link to.
     """
-    return _leads.discover_companies(query, sources, max(1, min(limit, 50)), exclude_domains)
+    return _leads.discover_companies(query, sources, max(1, min(limit, 50)), exclude_domains, expand_lists)
 
 
 @tool("leads")
@@ -298,14 +303,45 @@ def crm_push_hubspot(domains: list[str]) -> dict:
 
 # =============================================================================== sales
 @tool("sales")
-def company_news(company: str, limit: int = 8) -> dict:
-    """Recent news and Hacker News mentions for a company - trigger events (funding, launches, hires, layoffs).
+def company_news(company: str, limit: int = 8, max_age_days: int = 365) -> dict:
+    """Recent news and Hacker News stories about a company, newest first - trigger events (funding, launches,
+    hires, layoffs). Items older than max_age_days are dropped; undated items are kept and marked.
 
     Args:
         company: Company name (quotes are added automatically).
         limit: Max results per source.
+        max_age_days: Drop items older than this many days (0 = keep everything).
     """
-    return _search(f'"{company}"', ["news", "hackernews"], max(1, min(limit, 20)))
+    out = _search(f'"{company}"', ["news", "hackernews_recent"], max(1, min(limit, 20)))
+    return _recent_first(out, max_age_days)
+
+
+def _recent_first(out: dict, max_age_days: int) -> dict:
+    now = datetime.now(timezone.utc)
+    kept, dropped = [], 0
+    for r in out["results"]:
+        when = _parse_date(r.get("published"))
+        r["age_days"] = (now - when).days if when else None
+        if max_age_days and when and r["age_days"] > max_age_days:
+            dropped += 1
+            continue
+        kept.append(r)
+    kept.sort(key=lambda r: (r["age_days"] is None, r["age_days"] if r["age_days"] is not None else 0))
+    return {**out, "results": kept, "dropped_as_old": dropped}
+
+
+def _parse_date(value) -> datetime | None:
+    if not value:
+        return None
+    text = str(value).strip()
+    try:
+        when = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(text)  # RSS pubDate
+        except (TypeError, ValueError):
+            return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
 
 
 @tool("sales")
@@ -319,7 +355,8 @@ def outreach_hooks(domain: str, include_news: bool = True) -> dict:
     """
     acc = _ws().get_account(root_domain(domain))
     profile = acc["data"] if acc else _leads.enrich_company(domain)
-    news = _search(f'"{profile.get("name") or domain}"', ["news"], 5)["results"] if include_news else None
+    news = _recent_first(_search(f'"{profile.get("name") or domain}"', ["news"], 5), 365)["results"] \
+        if include_news else None
     return {"domain": profile.get("domain"), "hooks": _outreach.personalization_hooks(profile, news)}
 
 

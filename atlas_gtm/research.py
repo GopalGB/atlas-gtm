@@ -122,7 +122,8 @@ def gather(
             continue
         title = page.title or meta.get(requested, {}).get("title") or final_url
         src = ledger.registry.add(final_url, title, meta.get(requested, {}).get("published"))
-        sentences.extend((src.id, sent) for sent in split_sentences(page.text))
+        headings = {_norm(h) for _, h in page.headings} | {_norm(page.title)}
+        sentences.extend((src.id, sent) for sent in split_sentences(page.text) if not _is_headline(sent, headings))
 
     new_evidence: list[dict] = []
     next_id = len(ledger.evidence) + 1
@@ -206,6 +207,23 @@ _SCALE = ("thousand", "million", "billion", "trillion", "crore", "lakh", "k", "m
 
 def _years(text: str) -> list[str]:
     return sorted(set(re.findall(r"\b(?:19|20)\d\d\b", text)))
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"\W+", " ", (text or "").lower()).strip()
+
+
+_SMALL_WORDS = {"a", "an", "and", "as", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "vs", "with"}
+
+
+def _is_headline(sentence: str, headings: set[str]) -> bool:
+    """Headings, page titles and Title-Case lines without closing punctuation are labels, not evidence."""
+    if _norm(sentence) in headings:
+        return True
+    if sentence.rstrip().endswith((".", "!", "?", ":", ";", '"', "”")):
+        return False
+    words = [w for w in re.findall(r"[A-Za-z][\w'&-]*", sentence) if w.lower() not in _SMALL_WORDS]
+    return bool(words) and sum(w[0].isupper() for w in words) / len(words) >= 0.6
 
 
 def _typed_numbers(text: str) -> dict[str, set[str]]:

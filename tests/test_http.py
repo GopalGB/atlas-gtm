@@ -172,3 +172,16 @@ def test_post_is_not_resent_after_a_mid_request_drop(make_fetcher):
     f = make_fetcher(handler)
     r = f.post_json("https://api.example.com/create", {"name": "x"}, use_cache=False)
     assert not r.ok and len(calls) == 1
+
+
+def test_searxng_reports_when_every_engine_failed(monkeypatch):
+    from atlas_gtm.search import ProviderError, _searxng
+
+    monkeypatch.setenv("SEARXNG_URL", "http://localhost:8080")
+    get_settings.cache_clear()
+    body = '{"results": [], "unresponsive_engines": [["duckduckgo", "HTTP connection error"], ["google", "timeout"]]}'
+    stub = _StubFetcher({"http://localhost:8080/search": (200, body)})
+    with pytest.raises(ProviderError, match="duckduckgo \\(HTTP connection error\\), google \\(timeout\\)"):
+        _searxng("q", 5, stub, get_settings())
+    ok = _StubFetcher({"http://localhost:8080/search": (200, '{"results": [], "unresponsive_engines": []}')})
+    assert _searxng("q", 5, ok, get_settings()) == []

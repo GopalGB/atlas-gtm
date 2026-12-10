@@ -71,3 +71,17 @@ def test_conflicts_are_reported_once_with_years(isolated):
     assert c["kind"] == "money" and c["years_a"] == c["years_b"] == ["2025", "2026"]
     assert {frozenset(c["numbers_a"]), frozenset(c["numbers_b"])} == {
         frozenset({"55.98billion", "70.19billion"}), frozenset({"51.6billion", "64.5billion"})}
+
+
+def test_headings_and_headline_lines_are_not_evidence(isolated):
+    from atlas_gtm.research import gather
+
+    isolated.overrides["https://c.example.com/fdp"] = (
+        "<html><head><title>FDP Market Size Report</title></head><body><main>"
+        "<h1>Fraud Detection Market Size and Share Analysis</h1>"
+        "<p>Fraud Detection Market Size And Growth Forecast To 2031</p>"
+        "<p>The fraud detection market size reached USD 55.98 billion in 2025, driven by real-time payments.</p>"
+        "</main></body></html>")
+    out = gather("What is the fraud detection market size?", urls=["https://c.example.com/fdp"])
+    quotes = [e["quote"] for e in out["evidence"]]
+    assert quotes and all("55.98" in q for q in quotes)

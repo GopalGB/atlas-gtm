@@ -60,6 +60,11 @@ def _searxng(q: str, limit: int, f: Fetcher, s: Settings) -> list[SearchResult]:
     if not s.searxng_url:
         raise ProviderError("SEARXNG_URL not set")
     data = _json(f.get(s.searxng_url.rstrip("/") + "/search", params={"q": q, "format": "json"}, check_robots=False))
+    if not data.get("results") and data.get("unresponsive_engines"):
+        # Every engine failed: say so, or "no results" would look like an empty market.
+        engines = ", ".join(f"{e[0]} ({e[1]})" if isinstance(e, list | tuple) and len(e) > 1 else str(e)
+                            for e in data["unresponsive_engines"])
+        raise ProviderError(f"SearXNG engines unavailable: {engines}")
     return [
         SearchResult(r.get("title", ""), r.get("url", ""), r.get("content", ""), "searxng", r.get("publishedDate"))
         for r in data.get("results", [])[:limit]
@@ -182,8 +187,16 @@ def _gdelt(q: str, limit: int, f: Fetcher, s: Settings) -> list[SearchResult]:
     return out
 
 
-def _hackernews(q: str, limit: int, f: Fetcher, s: Settings) -> list[SearchResult]:
-    data = _json(f.get("https://hn.algolia.com/api/v1/search", params={"query": q, "hitsPerPage": limit}, check_robots=False))
+def _hackernews_recent(q: str, limit: int, f: Fetcher, s: Settings) -> list[SearchResult]:
+    """Hacker News stories, newest first (for trigger events rather than all-time relevance)."""
+    return _hackernews(q, limit, f, s, endpoint="search_by_date", tags="story", title_only=True)
+
+
+def _hackernews(q: str, limit: int, f: Fetcher, s: Settings, endpoint: str = "search",
+                tags: str | None = None, title_only: bool = False) -> list[SearchResult]:
+    params = {"query": q, "hitsPerPage": limit, **({"tags": tags} if tags else {}),
+              **({"restrictSearchableAttributes": "title"} if title_only else {})}
+    data = _json(f.get(f"https://hn.algolia.com/api/v1/{endpoint}", params=params, check_robots=False))
     out = []
     for h in data.get("hits", [])[:limit]:
         discussion = f"https://news.ycombinator.com/item?id={h.get('objectID')}"
@@ -347,6 +360,7 @@ PROVIDERS: dict[str, Callable[[str, int, Fetcher, Settings], list[SearchResult]]
     "news": _news,
     "gdelt": _gdelt,
     "hackernews": _hackernews,
+    "hackernews_recent": _hackernews_recent,
     "github": _github,
     "openalex": _openalex,
     "crossref": _crossref,

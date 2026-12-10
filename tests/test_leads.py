@@ -87,3 +87,32 @@ def test_keywords_tolerate_plurals():
     assert _contains("instant payments for merchants", "payment")
     assert not _contains("repayment schedules", "payment")
     assert _contains("our business", "business")
+
+
+def test_discovery_reads_lists_and_skips_institutions(isolated, monkeypatch):
+    from atlas_gtm import leads
+
+    results = [
+        {"title": "Top 10 Fraud Detection Startups in India (2026)", "url": "https://blog.example.com/blog/top-fraud-startups",
+         "snippet": "", "source": "searxng"},
+        {"title": "Sentinel - Fraud API", "url": "https://sentinel.dev/", "snippet": "Real-time risk scoring", "source": "searxng"},
+        {"title": "IndiaAI startup page", "url": "https://indiaai.gov.in/startup/insight-ai", "snippet": "", "source": "searxng"},
+        {"title": "someone/toy-dashboard", "url": "https://github.com/someone/toy-dashboard", "snippet": "", "source": "github",
+         "extra": {"stars": 3, "homepage": "https://toy-dashboard.example.org"}},
+        {"title": "bigco/sdk", "url": "https://github.com/bigco/sdk", "snippet": "", "source": "github",
+         "extra": {"stars": 5400, "homepage": "https://bigco.com"}},
+    ]
+    monkeypatch.setattr(leads, "search", lambda q, s, limit: {"results": results, "errors": {}})
+    isolated.overrides["https://blog.example.com/blog/top-fraud-startups"] = (
+        '<html><body><main><h1>Top 10</h1><p>Our picks.</p>'
+        '<a href="https://acmepay.io">Acme Pay</a> <a href="https://riskly.in/">Riskly</a>'
+        '<a href="https://www.linkedin.com/company/x">LinkedIn</a> <a href="https://blog.example.com/about">About us</a>'
+        '<a href="https://api.whatsapp.com/send?text=hi"></a> <a href="https://demo-app.vercel.app">Demo</a>'
+        '<a href="https://nodejs.org/api/http.html">HTTP handler</a>'
+        '<a href="https://news.example.com/2026/a-long-story">According to a detailed report by the news desk</a>'
+        '</main></body></html>')
+    out = leads.discover_companies("fraud detection startups India", limit=10)
+    doms = [c["domain"] for c in out["candidates"]]
+    assert doms == ["sentinel.dev", "bigco.com", "acmepay.io", "riskly.in"]
+    assert out["candidates"][2]["found_via"] == "list" and "Top 10" in out["candidates"][2]["evidence"]["snippet"]
+    assert out["lists_read"][0]["url"].endswith("top-fraud-startups")
