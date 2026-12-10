@@ -34,8 +34,9 @@ def _ws() -> Workspace:
 def web_search(query: str, sources: list[str] | None = None, limit: int = 8) -> dict:
     """Search multiple sources in parallel and return de-duplicated results (title, url, snippet, date).
 
-    Sources: 'web' (your configured SearXNG/Brave/Tavily/Serper), 'news', 'hackernews', 'github',
-    'openalex', 'arxiv', 'crossref', 'wikipedia', 'sec' (US filings), or groups 'academic', 'market', 'dev'.
+    Sources: 'web' (your configured SearXNG/Brave/Tavily/Serper), 'news' (Google News, falls back to
+    GDELT), 'gdelt', 'hackernews', 'github', 'openalex', 'arxiv', 'crossref', 'wikipedia', 'sec' (US filings),
+    or groups 'academic', 'market', 'dev'.
     If your agent already has its own web search, use it and pass the URLs to research_gather instead.
 
     Args:
@@ -433,7 +434,7 @@ def atlas_status() -> dict:
     return {
         "workspace": str(s.workspace.resolve()),
         "web_search_provider": web,
-        "keyless_sources": ["news", "hackernews", "github", "openalex", "arxiv", "crossref", "wikipedia"],
+        "keyless_sources": ["news", "gdelt", "hackernews", "github", "openalex", "arxiv", "crossref", "wikipedia"],
         "sec_enabled": bool(s.sec_contact),
         "hubspot_enabled": bool(s.hubspot_token),
         "respect_robots": s.respect_robots,

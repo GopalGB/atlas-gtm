@@ -28,3 +28,16 @@ def test_detect_tech_stack():
 def test_no_false_positive_from_text_mentions():
     html = "<html><body><p>We integrate with HubSpot, Salesforce and 6sense.</p></body></html>"
     assert detect(html) == []
+
+
+def test_reference_lists_and_citation_markers_are_dropped():
+    from atlas_gtm.extract import parse_html
+
+    html = """<html><body><div id="content">
+    <p>Radar scores every payment with machine learning trained across millions of businesses.<sup class="reference">[12]</sup></p>
+    <h2>References<span class="mw-editsection">[edit]</span></h2>
+    <div class="reflist"><ol class="references"><li>"Stripe debuts Radar" . techcrunch.com .</li></ol></div>
+    </div></body></html>"""
+    page = parse_html(html, "https://en.wikipedia.org/wiki/Stripe")
+    assert "techcrunch.com" not in page.text and "[12]" not in page.text and "[edit]" not in page.text
+    assert "Radar scores every payment" in page.text

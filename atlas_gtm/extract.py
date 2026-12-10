@@ -11,6 +11,9 @@ from bs4 import BeautifulSoup, Comment
 
 _NOISE_TAGS = ["script", "style", "noscript", "svg", "iframe", "form", "button", "template", "canvas"]
 _LAYOUT_TAGS = ["nav", "footer", "header", "aside"]
+# Reference lists, citation markers and wiki chrome: never quotable evidence.
+_DROP_SELECTORS = ("sup.reference, .mw-editsection, .reflist, .mw-references-wrap, ol.references, .references, "
+                   ".navbox, .vertical-navbox, #toc, .toc, .mw-jump-link, .catlinks, [role=navigation]")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}")
 _BAD_EMAIL_SUFFIX = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".js")
 _SOCIAL = {
@@ -135,6 +138,8 @@ def parse_html(html: str, url: str, keep_raw: bool = False) -> Page:
     for c in soup.find_all(string=lambda s: isinstance(s, Comment)):
         c.extract()
     for tag in soup.find_all(_NOISE_TAGS):
+        tag.decompose()
+    for tag in soup.select(_DROP_SELECTORS):
         tag.decompose()
     for level in ("h1", "h2", "h3"):
         for h in soup.find_all(level):

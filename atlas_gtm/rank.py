@@ -112,7 +112,8 @@ def top_bigrams(text: str, k: int = 15) -> list[tuple[str, int]]:
 _BOILERPLATE = re.compile(
     r"cookie|javascript|all rights reserved|subscribe|newsletter|sign up|log ?in|privacy policy|terms of (use|service)|"
     r"click here|pages displaying|this article (appears|needs|may)|citation needed|retrieved \d|archived from|"
-    r"skip to (main )?content|share this|follow us|download (the|our) (app|report)|book a demo|accept all",
+    r"skip to (main )?content|share this|follow us|download (the|our) (app|report)|book a demo|accept all|"
+    r"^\s*[\u2191^]|\s\.\s+[\w.-]+\.(com|org|net|io|co)\s*\.?\s*$",  # citation backlinks / "... site.com ." refs
     re.I,
 )
 _QUANT_Q = re.compile(r"\b(how (much|many|large|big|fast|often|long)|what (percent|percentage|share|size|number)|"

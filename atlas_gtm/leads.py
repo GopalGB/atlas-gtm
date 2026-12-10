@@ -94,8 +94,24 @@ _COUNTRY_NAMES = {"india": "IN", "united states": "US", "usa": "US", "united kin
                   "ireland": "IE", "switzerland": "CH", "israel": "IL"}
 
 
+def _page_match(path: str, low_text: str, sub: str, kind: str, paths, texts) -> int | None:
+    """How well a link matches a key page kind: 0 = section index, 1 = exact anchor text,
+    2 = a page inside the section, 3 = anchor text mention; None = no match."""
+    p_norm = path.rstrip("/") or "/"
+    if any(p_norm == p for p in paths) or (kind == "docs" and sub in {"docs", "developers", "developer"}):
+        return 0
+    if any(t == low_text for t in texts):
+        return 1
+    if any(p_norm.startswith(p + "/") or p_norm.startswith(p + "-") for p in paths):
+        return 2
+    if any(len(t) > 6 and t in low_text for t in texts):
+        return 3
+    return None
+
+
 def _find_pages(page: Page) -> dict[str, str]:
-    found: dict[str, str] = {}
+    """Key pages (pricing, careers, docs...), preferring a section's index over a page inside it."""
+    best: dict[str, tuple[tuple[int, int, int], str]] = {}
     host_root = root_domain(page.url)
     for url, text in page.links:
         if root_domain(url) != host_root:
@@ -103,13 +119,13 @@ def _find_pages(page: Page) -> dict[str, str]:
         path, low_text = urlsplit(url).path.lower(), text.lower()
         sub = urlsplit(url).netloc.lower().split(".")[0]
         for kind, (paths, texts) in _PAGE_RULES.items():
-            if kind in found:
+            rank = _page_match(path, low_text, sub, kind, paths, texts)
+            if rank is None:
                 continue
-            if any(path == p or path.startswith(p + "/") or path.startswith(p + "-") for p in paths) \
-                    or any(t == low_text or (len(t) > 6 and t in low_text) for t in texts) \
-                    or (kind == "docs" and sub in {"docs", "developers", "developer"}):
-                found[kind] = url
-    return found
+            key = (rank, path.strip("/").count("/"), len(path))
+            if kind not in best or key < best[kind][0]:
+                best[kind] = (key, url)
+    return {kind: url for kind, (_, url) in best.items()}
 
 
 def _employees(value) -> tuple[int | None, int | None]:

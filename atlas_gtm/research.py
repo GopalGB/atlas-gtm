@@ -265,7 +265,7 @@ def check_citations(markdown: str, ledger_id: str) -> dict:
     issues, supported, cited_total = [], 0, 0
     for sent in _draft_sentences(markdown):
         ids = [int(x) for m in _CITE.finditer(sent) for x in re.split(r"\s*,\s*", m.group(1))]
-        claim = _CITE.sub("", sent).strip()
+        claim = re.sub(r"\s+([.,;:!?])", r"\1", _CITE.sub("", sent)).strip()
         if not ids:
             if numbers_in(claim) and len(tokenize(claim)) >= 4:
                 issues.append({"sentence": claim, "problem": "uncited factual claim (contains figures)"})

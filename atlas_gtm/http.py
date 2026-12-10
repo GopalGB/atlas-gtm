@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import datetime
+import email.utils
 import hashlib
 import json
 import threading
@@ -85,7 +87,8 @@ class Fetcher:
 
     def _throttle(self, host: str) -> None:
         with self._host_lock(host):
-            wait = self.settings.per_host_delay_s - (time.time() - self._last_hit.get(host, 0.0))
+            delay = max(self.settings.per_host_delay_s, HOST_MIN_DELAY_S.get(host, 0.0))
+            wait = delay - (time.time() - self._last_hit.get(host, 0.0))
             if wait > 0:
                 time.sleep(wait)
             self._last_hit[host] = time.time()
@@ -145,8 +148,30 @@ class Fetcher:
 
     def _send(self, method, url, *, key, params=None, headers=None, json_body=None, use_cache=True,
               max_bytes: int | None = None) -> Response:
+        """Send once; on 429/503 wait out a short Retry-After (<= MAX_RETRY_WAIT_S) and retry once."""
+        resp, wait = self._send_once(method, url, params=params, headers=headers, json_body=json_body,
+                                     max_bytes=max_bytes)
+        if resp.status == 0 and (resp.error or "").split(":")[0] in TRANSIENT_ERRORS:
+            time.sleep(TRANSIENT_RETRY_WAIT_S)
+            resp, wait = self._send_once(method, url, params=params, headers=headers, json_body=json_body,
+                                         max_bytes=max_bytes)
+        if resp.status in RETRY_STATUSES:
+            if wait is not None and wait <= MAX_RETRY_WAIT_S:  # wait is None -> not retryable
+                time.sleep(wait)
+                resp, wait = self._send_once(method, url, params=params, headers=headers, json_body=json_body,
+                                             max_bytes=max_bytes)
+            if resp.status in RETRY_STATUSES:
+                hint = f"; retry after {int(wait)}s" if wait is not None else ""
+                resp.error = f"HTTP {resp.status} (rate limited or temporarily unavailable{hint})"
+        if use_cache:
+            self._cache_put(key, resp)
+        return resp
+
+    def _send_once(self, method, url, *, params=None, headers=None, json_body=None,
+                   max_bytes: int | None = None) -> tuple[Response, float | None]:
         limit = max_bytes or self.settings.max_fetch_bytes
         self._throttle(urlsplit(url).netloc)
+        wait: float | None = None
         try:
             with self._client.stream(method, url, params=params, headers=headers, json=json_body) as r:
                 chunks: list[bytes] = []
@@ -170,11 +195,40 @@ class Fetcher:
                     error=None if 200 <= r.status_code < 300 else f"HTTP {r.status_code}",
                     truncated=truncated,
                 )
+                if r.status_code == 429 or (r.status_code == 503 and r.headers.get("retry-after")):
+                    # 503 without Retry-After is usually a block or an outage, not worth waiting for
+                    wait = max(_retry_after_seconds(r.headers.get("retry-after")),
+                               HOST_MIN_DELAY_S.get(urlsplit(str(r.url)).netloc, 0.0))
         except httpx.HTTPError as e:
-            return Response(url=url, status=0, ok=False, error=f"{type(e).__name__}: {e}")
-        if use_cache:
-            self._cache_put(key, resp)
-        return resp
+            return Response(url=url, status=0, ok=False, error=f"{type(e).__name__}: {e}"), None
+        return resp, wait
+
+
+# Hosts that publish a stricter request rate than our default politeness delay.
+HOST_MIN_DELAY_S = {"api.gdeltproject.org": 5.5}
+
+RETRY_STATUSES = {429, 503}
+# Connection hiccups worth one quick retry (not timeouts: a slow site would just double the wait).
+TRANSIENT_ERRORS = {"ConnectError", "ReadError", "RemoteProtocolError", "WriteError"}
+TRANSIENT_RETRY_WAIT_S = 2.0
+MAX_RETRY_WAIT_S = 20.0
+DEFAULT_RETRY_WAIT_S = 3.0
+
+
+def _retry_after_seconds(value: str | None) -> float:
+    """Parse Retry-After (seconds or HTTP date). Missing/invalid -> a short default."""
+    if not value:
+        return DEFAULT_RETRY_WAIT_S
+    value = value.strip()
+    if value.isdigit():
+        return float(value)
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return DEFAULT_RETRY_WAIT_S
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.timezone.utc)
+    return max(0.0, (when - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
 
 
 _KEEP_HEADERS = {"server", "x-powered-by", "via", "x-generator", "x-shopify-stage", "x-vercel-id", "cf-ray",

@@ -17,6 +17,7 @@ class Offer(BaseModel):
     cta: str = Field("Worth a 15-minute look next week?", description="The ask")
     sender_name: str = ""
     sender_company: str = ""
+    pain: str = Field("", description="The problem you solve, in the buyer's words, e.g. 'chargeback disputes'")
 
 
 SEQUENCES: dict[str, list[dict]] = {
@@ -28,25 +29,26 @@ SEQUENCES: dict[str, list[dict]] = {
          "body": "Hi {{first_name}}, one more thought: {{hook_2}}\n\nIf {{value_prop}} isn't a priority right now, "
                  "just say so and I'll close the loop.\n\n{{sender_name}}"},
         {"day": 7, "channel": "linkedin", "subject": "",
-         "body": "Hi {{first_name}} - I work with {{segment}} teams on {{product}}. Saw {{hook_short_lower}}; would be good to connect."},
+         "body": "Hi {{first_name}} - I work with {{segment_teams}} on {{product}}. Saw {{hook_short_lower}}; would be good to connect."},
         {"day": 12, "channel": "email", "subject": "closing the loop",
          "body": "Hi {{first_name}}, I haven't heard back so I'll assume the timing is off. If {{value_prop}} becomes "
                  "a priority at {{company}}, I'm one reply away.\n\n{{sender_name}}"},
     ],
     "trigger_based": [
         {"day": 0, "channel": "email", "subject": "{{hook_short}}",
-         "body": "Hi {{first_name}},\n\n{{hook}} When that happens, {{pain}} tends to follow.\n\n{{product}} helps "
+         "body": "Hi {{first_name}},\n\n{{hook}}{{pain_line}}\n\n{{product}} helps "
                  "{{value_prop}}. {{proof_point}}\n\n{{cta}}\n\n{{sender_name}}"},
         {"day": 4, "channel": "email", "subject": "re: {{hook_short}}",
          "body": "{{first_name}}, one more data point: {{hook_2}}\n\nHappy to share how {{proof_point_short}}.\n\n{{sender_name}}"},
     ],
     "linkedin_connect": [
         {"day": 0, "channel": "linkedin", "subject": "",
-         "body": "Hi {{first_name}} - {{hook_short}} caught my eye. I help {{segment}} teams {{value_prop}}. Open to connecting?"},
+         "body": "Hi {{first_name}} - {{hook_short}} caught my eye. I help {{segment_teams}} {{value_prop}}. Open to connecting?"},
     ],
 }
 
 _MERGE = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
+_OPTIONAL_FIELDS = {"pain_line"}  # may render as "" without counting as unfilled
 
 
 def render(template: str, fields: dict) -> tuple[str, list[str]]:
@@ -55,7 +57,7 @@ def render(template: str, fields: dict) -> tuple[str, list[str]]:
     def sub(m: re.Match) -> str:
         key = m.group(1)
         val = fields.get(key)
-        if val in (None, ""):
+        if val is None or (val == "" and key not in _OPTIONAL_FIELDS):
             missing.append(key)
             return m.group(0)
         return str(val)
@@ -63,6 +65,17 @@ def render(template: str, fields: dict) -> tuple[str, list[str]]:
     text = _MERGE.sub(sub, template)
     text = re.sub(r"[ \t]+\n", "\n", text).strip()
     return text, sorted(set(missing))
+
+
+# On most websites, so they say nothing about the account.
+_UBIQUITOUS_TECH = {"Google Analytics", "Google Tag Manager", "Facebook Pixel", "Meta Pixel", "Hotjar", "Microsoft Clarity"}
+
+
+def _lower_first(text: str) -> str:
+    """Lowercase the first letter for mid-sentence use, keeping acronyms and proper nouns elsewhere."""
+    if len(text) > 1 and text[0].isupper() and not text[1].isupper():
+        return text[0].lower() + text[1:]
+    return text
 
 
 def personalization_hooks(profile: dict, news: list[dict] | None = None) -> list[dict]:
@@ -80,7 +93,8 @@ def personalization_hooks(profile: dict, news: list[dict] | None = None) -> list
         for sig in hiring.get("signals", [])[:2]:
             hooks.append({"hook": f"Looks like {name} is {sig}.", "hook_short": sig.split(" (")[0], "evidence": src, "type": "hiring"})
     for t in profile.get("tech", [])[:12]:
-        if t["category"] in {"payments", "marketing-automation", "crm", "abm", "chat", "ecommerce", "analytics"}:
+        if t["category"] in {"payments", "marketing-automation", "crm", "abm", "chat", "ecommerce", "analytics"} \
+                and t["name"] not in _UBIQUITOUS_TECH:
             hooks.append({"hook": f"Saw {name} runs {t['name']} on the site.", "hook_short": f"{name} + {t['name']}",
                           "evidence": f"site HTML ({t['evidence']})", "type": "technographic"})
     pricing = profile.get("pricing") or {}
@@ -101,17 +115,21 @@ def build_sequence(profile: dict, offer: Offer, sequence: str = "cold_4_step", f
                    segment: str = "", pain: str = "", news: list[dict] | None = None) -> dict:
     if sequence not in SEQUENCES:
         return {"ok": False, "error": f"unknown sequence; choose from {list(SEQUENCES)}"}
+    pain = pain or offer.pain
     hooks = personalization_hooks(profile, news)
     h1 = hooks[0] if hooks else {"hook": "", "hook_short": f"idea for {profile.get('name', '')}"}
     h2 = hooks[1] if len(hooks) > 1 else {"hook": "", "hook_short": ""}
     fields = {
         "first_name": first_name or "{{first_name}}",
         "company": profile.get("name") or profile.get("domain"),
-        "hook": h1["hook"], "hook_short": h1["hook_short"], "hook_short_lower": h1["hook_short"].lower(),
+        "hook": h1["hook"], "hook_short": h1["hook_short"], "hook_short_lower": _lower_first(h1["hook_short"]),
         "hook_2": h2["hook"] or offer.proof_point,
         "product": offer.product, "value_prop": offer.value_prop, "proof_point": offer.proof_point,
-        "proof_point_short": offer.proof_point.rstrip(".").lower(), "cta": offer.cta,
+        "proof_point_short": _lower_first(offer.proof_point.rstrip(".")), "cta": offer.cta,
         "sender_name": offer.sender_name, "segment": segment, "pain": pain,
+        # optional phrases: drop cleanly instead of leaving a raw merge field
+        "pain_line": f" When that happens, {pain} tends to follow." if pain else "",
+        "segment_teams": f"{segment} teams" if segment else "teams like yours",
     }
     steps = []
     for step in SEQUENCES[sequence]:

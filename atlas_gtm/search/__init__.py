@@ -10,6 +10,7 @@ they found with their own search tool to `research_gather` / `fetch_page`.
 from __future__ import annotations
 
 import html
+import json
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
@@ -108,14 +109,30 @@ def _serper(q: str, limit: int, f: Fetcher, s: Settings) -> list[SearchResult]:
 
 # ---------------------------------------------------------------------- keyless sources
 def _news(q: str, limit: int, f: Fetcher, s: Settings) -> list[SearchResult]:
+    """Google News RSS, falling back to GDELT when Google is unavailable or blocks the network."""
+    try:
+        return _google_news(q, limit, f)
+    except ProviderError as google_err:
+        try:
+            return _gdelt(q, limit, f, s)
+        except ProviderError as gdelt_err:
+            raise ProviderError(f"google news: {google_err}; gdelt fallback: {gdelt_err}") from None
+
+
+def _google_news(q: str, limit: int, f: Fetcher) -> list[SearchResult]:
     resp = f.get(
         "https://news.google.com/rss/search",
         params={"q": q, "hl": "en-US", "gl": "US", "ceid": "US:en"},
         check_robots=False,
     )
     if not resp.ok:
+        if "automated queries" in resp.text:
+            raise ProviderError("Google blocked this network as automated traffic")
         raise ProviderError(resp.error or "news feed unavailable")
-    root = ET.fromstring(resp.text)
+    try:
+        root = ET.fromstring(resp.text)
+    except ET.ParseError as e:
+        raise ProviderError(f"unreadable news feed: {e}") from None
     out = []
     for item in root.iter("item"):
         source_el = item.find("source")
@@ -130,6 +147,38 @@ def _news(q: str, limit: int, f: Fetcher, s: Settings) -> list[SearchResult]:
         ))
         if len(out) >= limit:
             break
+    return out
+
+
+def _gdelt(q: str, limit: int, f: Fetcher, s: Settings) -> list[SearchResult]:
+    """GDELT DOC 2.0: free global news index with direct article URLs (asks for <= 1 request / 5 s)."""
+    resp = f.get(
+        "https://api.gdeltproject.org/api/v2/doc/doc",
+        params={"query": q, "mode": "artlist", "format": "json", "maxrecords": max(1, min(limit, 75)),
+                "sort": "hybridrel"},
+        check_robots=False,
+    )
+    if not resp.ok:
+        raise ProviderError(resp.error or "gdelt unavailable")
+    try:
+        data = json.loads(resp.text)
+    except json.JSONDecodeError:
+        # GDELT answers query problems (e.g. "phrase too short") in plain text with HTTP 200
+        raise ProviderError(re.sub(r"\s+", " ", resp.text).strip()[:200] or "empty gdelt response") from None
+    out = []
+    for a in (data.get("articles") or [])[:limit]:
+        seen = a.get("seendate") or ""
+        published = (f"{seen[0:4]}-{seen[4:6]}-{seen[6:8]}T{seen[9:11]}:{seen[11:13]}:{seen[13:15]}Z"
+                     if re.fullmatch(r"\d{8}T\d{6}Z", seen) else seen or None)
+        out.append(SearchResult(
+            # GDELT tokenizes titles ("In - Store , With"); undo the spacing around punctuation
+            title=re.sub(r"(\w) - (\w)", r"\1-\2", re.sub(r"\s+([,.;:!?%)])", r"\1", a.get("title", ""))),
+            url=a.get("url", ""),
+            snippet="",
+            source="gdelt",
+            published=published,
+            extra={"publisher": a.get("domain"), "language": a.get("language"), "country": a.get("sourcecountry")},
+        ))
     return out
 
 
@@ -216,9 +265,19 @@ def _crossref(q: str, limit: int, f: Fetcher, s: Settings) -> list[SearchResult]
 _ATOM = "{http://www.w3.org/2005/Atom}"
 
 
+def _arxiv_query(q: str) -> str:
+    """arXiv treats `all:a b c` loosely; require every meaningful term (quoted phrases kept)."""
+    from ..rank import STOPWORDS
+
+    parts = re.findall(r'"[^"]+"|[\w-]+', q)
+    terms = [p for p in parts if p.startswith('"') or (p.lower() not in STOPWORDS and len(p) > 1)][:6]
+    return " AND ".join(f"all:{t}" for t in terms) if terms else f"all:{q}"
+
+
 def _arxiv(q: str, limit: int, f: Fetcher, s: Settings) -> list[SearchResult]:
     resp = f.get("https://export.arxiv.org/api/query",
-                 params={"search_query": f"all:{q}", "max_results": limit}, check_robots=False)
+                 params={"search_query": _arxiv_query(q), "max_results": limit, "sortBy": "relevance"},
+                 check_robots=False)
     if not resp.ok:
         raise ProviderError(resp.error or "arxiv unavailable")
     root = ET.fromstring(resp.text)
@@ -286,6 +345,7 @@ PROVIDERS: dict[str, Callable[[str, int, Fetcher, Settings], list[SearchResult]]
     "tavily": _tavily,
     "serper": _serper,
     "news": _news,
+    "gdelt": _gdelt,
     "hackernews": _hackernews,
     "github": _github,
     "openalex": _openalex,
