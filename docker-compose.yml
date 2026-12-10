@@ -4,9 +4,10 @@ services:
   searxng:
     image: searxng/searxng:latest
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"   # local only; drop "127.0.0.1:" to share it on your network
     volumes:
       - ./deploy/searxng/settings.yml:/etc/searxng/settings.yml:ro
     environment:
       - SEARXNG_BASE_URL=http://localhost:8080/
+      - GRANIAN_HOST=0.0.0.0     # the image defaults to IPv6-only (::), which fails on hosts without IPv6
     restart: unless-stopped

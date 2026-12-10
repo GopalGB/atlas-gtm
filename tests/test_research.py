@@ -52,3 +52,22 @@ def test_verify_check_and_report():
     assert rep["removed_invalid_citations"] == [99]
     text = open(rep["path"]).read()
     assert "## Sources" in text and "[99]" not in text and "Citation audit" in text
+
+
+def test_conflicts_are_reported_once_with_years(isolated):
+    from atlas_gtm.research import gather
+
+    page = ("<html><head><title>{t}</title></head><body><main><p>{p}</p>"
+            "<p>Analysts track adoption across banks, fintechs and marketplaces in every region worldwide.</p></main></body></html>")
+    isolated.overrides["https://a.example.com/fdp"] = page.format(
+        t="FDP market A", p="The fraud detection and prevention market size grew from USD 55.98 billion in 2025 to USD 70.19 billion in 2026.")
+    isolated.overrides["https://b.example.com/fdp"] = page.format(
+        t="FDP market B", p="The fraud detection and prevention market size increased from USD 51.6 billion in 2025 to USD 64.5 billion in 2026.")
+    out = gather("What is the fraud detection and prevention market size?",
+                 urls=["https://a.example.com/fdp", "https://b.example.com/fdp"])
+    conflicts = out["possible_conflicts"]
+    assert len(conflicts) == 1
+    c = conflicts[0]
+    assert c["kind"] == "money" and c["years_a"] == c["years_b"] == ["2025", "2026"]
+    assert {frozenset(c["numbers_a"]), frozenset(c["numbers_b"])} == {
+        frozenset({"55.98billion", "70.19billion"}), frozenset({"51.6billion", "64.5billion"})}

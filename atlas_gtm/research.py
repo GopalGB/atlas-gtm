@@ -155,6 +155,7 @@ def gather(
     all_ev = ledger.evidence + new_evidence
     toks = {e["id"]: tokenize(e["quote"]) for e in all_ev}
     conflicts = []
+    seen_pairs: set[frozenset] = set()
     for e in new_evidence:
         e["corroborated_by"] = sorted({
             o["source_id"] for o in all_ev
@@ -169,9 +170,14 @@ def gather(
             on = _typed_numbers(o["quote"])
             shared = set(toks[e["id"]]) & set(toks[o["id"]])
             clash = [k for k in en.keys() & on.keys() if not (en[k] & on[k])]
-            if clash and len(shared - {t for t in shared if any(c.isdigit() for c in t)}) >= 3:
+            pair = frozenset((e["id"], o["id"]))
+            if clash and pair not in seen_pairs \
+                    and len(shared - {t for t in shared if any(c.isdigit() for c in t)}) >= 3:
+                seen_pairs.add(pair)
+                # years let the reader tell a real disagreement from forecasts for different periods
                 conflicts.append({"a": e["id"], "b": o["id"], "kind": clash[0],
-                                  "numbers_a": sorted(en[clash[0]]), "numbers_b": sorted(on[clash[0]])})
+                                  "numbers_a": sorted(en[clash[0]]), "numbers_b": sorted(on[clash[0]]),
+                                  "years_a": _years(e["quote"]), "years_b": _years(o["quote"])})
     ledger.evidence.extend(new_evidence)
     ledger.failed.extend(failed_now)
     ledger.save()
@@ -194,13 +200,22 @@ def gather(
     }
 
 
+_CURRENCY_WORDS = re.compile(r"\b(USD|US\$|EUR|GBP|INR|JPY|CNY|Rs\.?|dollars?|euros?|rupees?)\b", re.I)
+_SCALE = ("thousand", "million", "billion", "trillion", "crore", "lakh", "k", "m", "bn", "b", "tn")
+
+
+def _years(text: str) -> list[str]:
+    return sorted(set(re.findall(r"\b(?:19|20)\d\d\b", text)))
+
+
 def _typed_numbers(text: str) -> dict[str, set[str]]:
     """Numbers grouped by kind (percent / money / count), ignoring bare years."""
     out: dict[str, set[str]] = {}
+    currency_text = bool(_CURRENCY_WORDS.search(text))
     for n in numbers_in(text):
         if n.endswith(("%", "percent")):
             kind = "percent"
-        elif n[0] in "$€£₹":
+        elif n[0] in "$€£₹" or (currency_text and n.lower().endswith(_SCALE)):
             kind = "money"
         elif re.fullmatch(r"(19|20)\d\d", n):
             continue

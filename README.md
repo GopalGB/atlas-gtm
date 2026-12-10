@@ -103,7 +103,7 @@ atlas call score_company --args '{"domain":"acme.com","icp":{"keywords":["fraud"
 
 \* writes to an external system, so ask the user first. Run `atlas tools list` for one-line descriptions.
 
-**Search sources.** These work with no keys: `news` (Google News RSS), `hackernews`, `github`,
+**Search sources.** These work with no keys: `news` (Google News RSS, falling back to GDELT), `gdelt`, `hackernews`, `github`,
 `openalex`, `arxiv`, `crossref` and `wikipedia`. `sec` (EDGAR full-text) also needs no key, but set
 `ATLAS_SEC_CONTACT` to identify yourself. General `web` search uses whichever provider you
 configure: **SearXNG (free, self-hosted)**, Brave, Tavily or Serper. If none is configured, an
@@ -114,6 +114,8 @@ Free general web search in one command:
 ```bash
 docker compose up -d searxng && export SEARXNG_URL=http://localhost:8080
 ```
+
+It listens on localhost only. Edit the port line in `docker-compose.yml` to share it on your network.
 
 ## Workflows
 
