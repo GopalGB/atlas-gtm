@@ -76,12 +76,14 @@ def _brave(q: str, limit: int, f: Fetcher, s: Settings) -> list[SearchResult]:
         raise ProviderError("BRAVE_API_KEY not set")
     data = _json(f.get(
         "https://api.search.brave.com/res/v1/web/search",
-        params={"q": q, "count": min(limit, 20)},
+        params={"q": q, "count": min(limit, 20), "text_decorations": "false"},
         headers={"X-Subscription-Token": s.brave_api_key, "Accept": "application/json"},
         check_robots=False,
     ))
+    # page_age is the published/modified date; age is display text such as "2 days ago".
     return [
-        SearchResult(r.get("title", ""), r.get("url", ""), _strip_tags(r.get("description", "")), "brave", r.get("age"))
+        SearchResult(r.get("title", ""), r.get("url", ""), _strip_tags(r.get("description", "")), "brave",
+                     r.get("page_age") or r.get("age"))
         for r in data.get("web", {}).get("results", [])[:limit]
     ]
 
@@ -91,7 +93,7 @@ def _tavily(q: str, limit: int, f: Fetcher, s: Settings) -> list[SearchResult]:
         raise ProviderError("TAVILY_API_KEY not set")
     data = _json(f.post_json(
         "https://api.tavily.com/search",
-        {"query": q, "max_results": min(limit, 20)},
+        {"query": q, "max_results": min(limit, 20), "include_published_date": True},
         headers={"Authorization": f"Bearer {s.tavily_api_key}"},
     ))
     return [

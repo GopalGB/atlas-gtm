@@ -681,23 +681,57 @@ def export_accounts(min_score: float = 0, fmt: str = "csv", path: str | None = N
     return {"path": out_path, "rows": len(rows)}
 
 
-def push_to_hubspot(domains: list[str]) -> dict:
-    """Create/update companies in HubSpot (CRM v3). Requires HUBSPOT_ACCESS_TOKEN (private app token)."""
+HUBSPOT_API = "https://api.hubapi.com/crm/v3/objects/companies"
+
+
+def _hubspot_find(client, domain: str) -> str | None:
+    """Record id of the HubSpot company with this domain, if any (domain is HubSpot's de-dup key)."""
+    r = client.post(f"{HUBSPOT_API}/search", json={
+        "filterGroups": [{"filters": [{"propertyName": "domain", "operator": "EQ", "value": domain}]}],
+        "properties": ["domain", "name"], "sorts": [], "limit": 1, "after": "0"})
+    if r.status_code >= 300:
+        raise RuntimeError(f"search failed: HTTP {r.status_code} {r.text[:200]}")
+    results = r.json().get("results") or []
+    return str(results[0]["id"]) if results else None
+
+
+def push_to_hubspot(domains: list[str], *, client=None) -> dict:
+    """Upsert enriched companies into HubSpot (CRM v3): update the record with the same domain if one
+    exists, otherwise create it. Requires HUBSPOT_ACCESS_TOKEN (private app token with
+    crm.objects.companies.read and .write). HubSpot's search index lags a few seconds behind writes,
+    so a company created moments ago by another process may not be found yet."""
     import httpx
 
     token = get_settings().hubspot_token
     if not token:
         return {"ok": False, "error": "HUBSPOT_ACCESS_TOKEN not set"}
     ws = Workspace(get_settings().workspace)
+    own = client is None
+    client = client or httpx.Client(timeout=20)
+    client.headers["Authorization"] = f"Bearer {token}"
     results = []
-    with httpx.Client(timeout=20, headers={"Authorization": f"Bearer {token}"}) as client:
-        for d in domains:
-            acc = ws.get_account(root_domain(d))
+    try:
+        for d in dict.fromkeys(root_domain(x) for x in domains):  # de-dup, keep order
+            acc = ws.get_account(d)
             if not acc:
                 results.append({"domain": d, "ok": False, "error": "not enriched yet"})
                 continue
-            props = {"name": acc["name"], "domain": acc["domain"], "description": (acc["data"].get("description") or "")[:1000]}
-            r = client.post("https://api.hubapi.com/crm/v3/objects/companies", json={"properties": props})
-            results.append({"domain": d, "ok": r.status_code < 300, "status": r.status_code,
-                            **({"id": r.json().get("id")} if r.status_code < 300 else {"error": r.text[:200]})})
+            props = {"name": acc["name"], "domain": acc["domain"],
+                     "description": (acc["data"].get("description") or "")[:1000]}
+            try:
+                existing = _hubspot_find(client, acc["domain"])
+                if existing:
+                    r = client.patch(f"{HUBSPOT_API}/{existing}", json={"properties": props})
+                else:
+                    r = client.post(HUBSPOT_API, json={"properties": props})
+            except (httpx.HTTPError, RuntimeError, ValueError) as e:
+                results.append({"domain": d, "ok": False, "error": str(e)[:300]})
+                continue
+            ok = r.status_code < 300
+            results.append({"domain": d, "ok": ok, "status": r.status_code,
+                            "action": "updated" if existing else "created",
+                            **({"id": r.json().get("id")} if ok else {"error": r.text[:200]})})
+    finally:
+        if own:
+            client.close()
     return {"ok": all(r["ok"] for r in results), "results": results}

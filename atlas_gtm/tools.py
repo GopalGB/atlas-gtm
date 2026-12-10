@@ -293,7 +293,8 @@ def export_accounts(min_score: float = 0, format: Literal["csv", "json"] = "csv"
 
 @tool("leads", side_effects=True)
 def crm_push_hubspot(domains: list[str]) -> dict:
-    """Create companies in HubSpot from enriched accounts (needs HUBSPOT_ACCESS_TOKEN). Ask the user before calling.
+    """Upsert enriched accounts into HubSpot companies: updates the company with the same domain, else creates
+    one (needs HUBSPOT_ACCESS_TOKEN). Ask the user before calling.
 
     Args:
         domains: Enriched account domains to push.

@@ -196,7 +196,7 @@ Copy `.env.example` to `.env`. All settings are optional.
 | `SEARXNG_URL` / `BRAVE_API_KEY` / `TAVILY_API_KEY` / `SERPER_API_KEY` | General web search provider |
 | `GITHUB_TOKEN` | Higher GitHub search rate limits |
 | `ATLAS_SEC_CONTACT` | Enables SEC EDGAR search (e.g. `YourCo ops@yourco.com`) |
-| `HUBSPOT_ACCESS_TOKEN` | Enables `crm_push_hubspot` |
+| `HUBSPOT_ACCESS_TOKEN` | Enables `crm_push_hubspot` (private app token with `crm.objects.companies.read` and `.write`; updates the company with the same domain, else creates one) |
 | `ATLAS_RESPECT_ROBOTS`, `ATLAS_PER_HOST_DELAY`, `ATLAS_CACHE_TTL` | Crawl politeness and caching |
 | `ANTHROPIC_API_KEY`, `ATLAS_MODEL`, `ATLAS_BUDGET_USD` | Optional Claude layer |
 
