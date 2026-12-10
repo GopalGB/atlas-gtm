@@ -103,7 +103,8 @@ atlas call score_company --args '{"domain":"acme.com","icp":{"keywords":["fraud"
 
 \* writes to an external system, so ask the user first. Run `atlas tools list` for one-line descriptions.
 
-**Search sources.** These work with no keys: `news` (Google News RSS, falling back to GDELT), `gdelt`, `hackernews`, `github`,
+**Search sources.** These work with no keys: `news` (Google News RSS, falling back to GDELT), `gdelt`, `hackernews`,
+`hackernews_recent` (newest stories whose title matches), `github`,
 `openalex`, `arxiv`, `crossref` and `wikipedia`. `sec` (EDGAR full-text) also needs no key, but set
 `ATLAS_SEC_CONTACT` to identify yourself. General `web` search uses whichever provider you
 configure: **SearXNG (free, self-hosted)**, Brave, Tavily or Serper. If none is configured, an
@@ -139,6 +140,12 @@ atlas score acmepay.io other.com --icp examples/icp.yaml      # enriches if need
 atlas export --min-score 55                                     # workspace/accounts.csv
 ```
 
+Discovery classifies each search result as a company, a list article ("top 20 fraud detection
+startups") or noise, opens the list articles and collects the companies they link to
+(`--no-lists` skips that). Enrichment reads the site and public job boards. It records the
+company's country from its structured address, job locations, domain and phone numbers, and
+lists open roles by department.
+
 `examples/icp.yaml` covers keywords, negative keywords, `tech_any` and `tech_none`, countries,
 employee range, required pages, hiring departments, GTM motion and weights.
 
@@ -149,8 +156,9 @@ atlas news "Acme Pay"
 atlas sequence acmepay.io --offer examples/offer.yaml --first-name Priya --segment fintech
 ```
 
-Hooks come from evidence (hiring, tech stack, pricing model, news), and each one carries its
-source. Every email is linted for length, spam triggers, links, unfilled merge fields, you-vs-we
+`atlas news` lists the newest items first and drops anything older than a year
+(`--max-age-days`). Hooks come from evidence (hiring, tech stack, pricing model, recent news),
+and each one carries its source. Every email is linted for length, spam triggers, links, unfilled merge fields, you-vs-we
 balance and CTA, with compliance reminders.
 
 ### Marketing

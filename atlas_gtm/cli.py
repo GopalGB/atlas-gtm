@@ -121,9 +121,10 @@ def report(title: str, draft: Path, ledger: str, pretty: bool = PRETTY):
 
 # ------------------------------------------------------------------ leads
 @app.command()
-def discover(query: str, limit: int = 20, pretty: bool = PRETTY):
-    """Find candidate company domains for a market query."""
-    _run("discover_companies", {"query": query, "limit": limit}, pretty)
+def discover(query: str, limit: int = 20, no_lists: bool = typer.Option(False, "--no-lists", help="Don't open list articles"),
+             pretty: bool = PRETTY):
+    """Find candidate company domains for a market query (also reads 'top N startups' list articles)."""
+    _run("discover_companies", {"query": query, "limit": limit, "expand_lists": not no_lists}, pretty)
 
 
 @app.command()
@@ -150,9 +151,10 @@ def export(min_score: float = 0, fmt: str = typer.Option("csv", "--format"), pat
 
 # ------------------------------------------------------------------ sales / marketing
 @app.command()
-def news(company: str, limit: int = 8, pretty: bool = PRETTY):
-    """Recent news + HN mentions for a company."""
-    _run("company_news", {"company": company, "limit": limit}, pretty)
+def news(company: str, limit: int = 8, max_age_days: int = typer.Option(365, help="0 keeps everything"),
+         pretty: bool = PRETTY):
+    """Recent news + HN mentions for a company, newest first."""
+    _run("company_news", {"company": company, "limit": limit, "max_age_days": max_age_days}, pretty)
 
 
 @app.command()

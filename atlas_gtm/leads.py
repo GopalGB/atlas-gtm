@@ -33,6 +33,12 @@ NON_COMPANY_DOMAINS = {
     "theverge.com", "wired.com", "google.com", "apple.com", "amazon.com", "microsoft.com", "gartner.com",
     "statista.com", "news.google.com", "substack.com", "glassdoor.com", "indeed.com", "builtin.com",
     "tracxn.com", "pitchbook.com", "zoominfo.com", "apollo.io", "owler.com", "cbinsights.com", "trustpilot.com",
+    # tech and business media
+    "inc42.com", "yourstory.com", "entrackr.com", "economictimes.com", "indiatimes.com", "livemint.com",
+    "moneycontrol.com", "techinasia.com", "venturebeat.com", "sifted.eu", "fintechfutures.com", "finextra.com",
+    "thepaypers.com", "pymnts.com", "axios.com", "ft.com", "theinformation.com", "inc.com", "fastcompany.com",
+    "zdnet.com", "techradar.com", "eu-startups.com", "tech.eu", "businesswire.com", "prnewswire.com",
+    "globenewswire.com",
     # share buttons, app stores, link shorteners, developer docs
     "whatsapp.com", "wa.me", "t.me", "telegram.org", "pinterest.com", "tiktok.com", "threads.net", "bit.ly",
     "discord.gg", "react.dev", "npmjs.com", "pypi.org", "stackoverflow.com", "w3.org", "mozilla.org",
