@@ -116,3 +116,27 @@ def test_discovery_reads_lists_and_skips_institutions(isolated, monkeypatch):
     assert doms == ["sentinel.dev", "bigco.com", "acmepay.io", "riskly.in"]
     assert out["candidates"][2]["found_via"] == "list" and "Top 10" in out["candidates"][2]["evidence"]["snippet"]
     assert out["lists_read"][0]["url"].endswith("top-fraud-startups")
+
+
+def test_discovery_reads_publisher_lists_but_never_lists_publishers(isolated, monkeypatch):
+    from atlas_gtm import leads
+
+    results = [
+        {"title": "TechCrunch: Riskly raises $12M", "url": "https://techcrunch.com/2026/12/01/riskly-raises/",
+         "snippet": "", "source": "searxng"},
+        {"title": "15 Payment Gateway Startups In India To Watch", "url": "https://inc42.com/features/payment-startups/",
+         "snippet": "", "source": "searxng"},
+        {"title": "Sentinel - Fraud API", "url": "https://sentinel.dev/", "snippet": "", "source": "searxng"},
+    ]
+    monkeypatch.setattr(leads, "search", lambda q, s, limit: {"results": results, "errors": {}})
+    isolated.overrides["https://inc42.com/features/payment-startups"] = (
+        '<html><body><main><h1>15 startups</h1><p>Our list.</p>'
+        '<a href="https://cashfree.com">Cashfree</a> <a href="https://easebuzz.in/">Easebuzz</a>'
+        '<a href="https://yourstory.com/companies">YourStory</a> <a href="https://inc42.com/buzz/">More news</a>'
+        '</main></body></html>')
+    out = leads.discover_companies("payment gateway startups India", limit=10)
+    assert [c["domain"] for c in out["candidates"]] == ["sentinel.dev", "cashfree.com", "easebuzz.in"]
+    assert [x["url"] for x in out["lists_read"]] == ["https://inc42.com/features/payment-startups/"]
+
+    excluded = leads.discover_companies("payment gateway startups India", limit=10, exclude_domains=["inc42.com"])
+    assert excluded["lists_read"] == [] and [c["domain"] for c in excluded["candidates"]] == ["sentinel.dev"]

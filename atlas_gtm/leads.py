@@ -33,12 +33,6 @@ NON_COMPANY_DOMAINS = {
     "theverge.com", "wired.com", "google.com", "apple.com", "amazon.com", "microsoft.com", "gartner.com",
     "statista.com", "news.google.com", "substack.com", "glassdoor.com", "indeed.com", "builtin.com",
     "tracxn.com", "pitchbook.com", "zoominfo.com", "apollo.io", "owler.com", "cbinsights.com", "trustpilot.com",
-    # tech and business media
-    "inc42.com", "yourstory.com", "entrackr.com", "economictimes.com", "indiatimes.com", "livemint.com",
-    "moneycontrol.com", "techinasia.com", "venturebeat.com", "sifted.eu", "fintechfutures.com", "finextra.com",
-    "thepaypers.com", "pymnts.com", "axios.com", "ft.com", "theinformation.com", "inc.com", "fastcompany.com",
-    "zdnet.com", "techradar.com", "eu-startups.com", "tech.eu", "businesswire.com", "prnewswire.com",
-    "globenewswire.com",
     # share buttons, app stores, link shorteners, developer docs
     "whatsapp.com", "wa.me", "t.me", "telegram.org", "pinterest.com", "tiktok.com", "threads.net", "bit.ly",
     "discord.gg", "react.dev", "npmjs.com", "pypi.org", "stackoverflow.com", "w3.org", "mozilla.org",
@@ -46,6 +40,20 @@ NON_COMPANY_DOMAINS = {
     "vercel.app", "netlify.app", "github.io", "herokuapp.com", "pages.dev", "web.app", "firebaseapp.com",
     "onrender.com", "fly.dev", "notion.site", "wordpress.com", "blogspot.com", "wixsite.com", "framer.website",
 }
+
+# Publishers and directories: never a candidate themselves, but their "top N startups" articles are
+# read for the companies they link to.
+LIST_PUBLISHERS = {
+    "medium.com", "substack.com", "builtin.com", "techcrunch.com", "forbes.com", "bloomberg.com", "reuters.com",
+    "businessinsider.com", "wsj.com", "nytimes.com", "cnbc.com", "theverge.com", "wired.com",
+    "inc42.com", "yourstory.com", "entrackr.com", "economictimes.com", "indiatimes.com", "livemint.com",
+    "moneycontrol.com", "techinasia.com", "venturebeat.com", "sifted.eu", "fintechfutures.com", "finextra.com",
+    "thepaypers.com", "pymnts.com", "axios.com", "ft.com", "theinformation.com", "inc.com", "fastcompany.com",
+    "zdnet.com", "techradar.com", "eu-startups.com", "tech.eu", "businesswire.com", "prnewswire.com",
+    "globenewswire.com",
+}
+NON_COMPANY_DOMAINS |= LIST_PUBLISHERS
+
 _SHARE_PATH = re.compile(r"/(share|sharer|intent/tweet|send\b|shareArticle)", re.I)
 MIN_GITHUB_STARS = 200  # below this a repo is usually a demo, not a company
 
@@ -611,12 +619,17 @@ def _companies_in_list(url: str, max_links: int = 25) -> list[tuple[str, str]]:
 def discover_companies(query: str, sources: list[str] | None = None, limit: int = 20,
                        exclude_domains: list[str] | None = None, expand_lists: bool = True) -> dict:
     sr = search(query, sources or ["web", "hackernews", "github"], limit=min(20, max(limit, 8)))
-    skip = NON_COMPANY_DOMAINS | {root_domain(d) for d in (exclude_domains or [])}
+    excluded = {root_domain(d) for d in (exclude_domains or [])}
+    skip = NON_COMPANY_DOMAINS | excluded
     seen: dict[str, dict] = {}
     lists: list[dict] = []
     for r in sr["results"]:
         url = (r.get("extra") or {}).get("homepage") or r["url"]
         dom = root_domain(url)
+        # A publisher's dated URL looks like an article either way; only a list-style title earns a read.
+        if dom in LIST_PUBLISHERS and dom not in excluded and _LIST_TITLE.search(r.get("title") or ""):
+            lists.append({"url": r["url"], "title": r.get("title", "")[:120]})
+            continue
         if not dom or "." not in dom or dom in skip or dom in seen:
             continue
         extra = r.get("extra") or {}
