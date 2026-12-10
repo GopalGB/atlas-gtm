@@ -187,26 +187,44 @@ def deep_research(question: str, depth: str = typer.Option("standard", help="qui
                   allow: list[str] = typer.Option(None, "--allow-domain"), block: list[str] = typer.Option(None, "--block-domain"),
                   pretty: bool = PRETTY):
     """[Claude, spends tokens] Plan -> search -> verify -> synthesize a cited report."""
-    from .ai import require_anthropic
 
-    require_anthropic()
-    from .ai.client import LLM
-    from .ai.deep_research import DeepResearcher
+    def go():
+        from .ai.client import LLM
+        from .ai.deep_research import DeepResearcher
 
-    llm = LLM(on_event=lambda m: typer.echo(f"· {m}", err=True))
-    _emit(DeepResearcher(llm, depth).run(question, allowed_domains=allow or None, blocked_domains=block or None), pretty)
+        llm = LLM(on_event=lambda m: typer.echo(f"· {m}", err=True))
+        return DeepResearcher(llm, depth).run(question, allowed_domains=allow or None, blocked_domains=block or None)
+
+    _run_claude(go, pretty)
 
 
 @app.command()
 def autopilot(goal: str, max_steps: int = 25, allow_side_effects: bool = False, pretty: bool = PRETTY):
     """[Claude, spends tokens] Let Claude pursue a GTM goal using every Atlas tool."""
-    from .ai import require_anthropic
 
-    require_anthropic()
-    from .ai.autopilot import run
+    def go():
+        from .ai.autopilot import run
 
-    _emit(run(goal, max_steps=max_steps, allow_side_effects=allow_side_effects,
-              on_event=lambda m: typer.echo(f"· {m}", err=True)), pretty)
+        return run(goal, max_steps=max_steps, allow_side_effects=allow_side_effects,
+                   on_event=lambda m: typer.echo(f"· {m}", err=True))
+
+    _run_claude(go, pretty)
+
+
+def _run_claude(fn, pretty: bool | None) -> None:
+    """Run a Claude-layer command; fixable failures become {"ok": false, "error": ...} instead of a traceback."""
+    from .ai import explain_error, require_anthropic
+
+    try:
+        require_anthropic()
+        result = fn()
+    except Exception as e:  # noqa: BLE001 - re-raised below unless we can explain it
+        message = explain_error(e)
+        if message is None:
+            raise
+        _emit({"ok": False, "error": message}, pretty)
+        return
+    _emit(result, pretty)
 
 
 if __name__ == "__main__":

@@ -39,9 +39,9 @@ autopilot agent.
 - **Real buying signals from first-party sources.** Atlas reads a company's own website for tech
   stack, pricing model, GTM motion, key pages and location hints. It reads open roles by department
   from public Greenhouse, Lever, Ashby and Workable boards, and turns them into signals like
-  *"scaling sales team (39 open roles)"* or *"hiring RevOps"*.
-- **Transparent scoring.** ICP scores come with reasons and list the data that was missing. Unknown
-  data never counts against a lead, and disqualifiers are explicit.
+  *"scaling its sales team (39 open roles)"* or *"expanding risk and compliance (4 open roles)"*.
+- **Transparent scoring.** ICP scores come with reasons and list the data that was missing. Unknown data scores neutral (half credit) and
+  is listed as missing, so a verified match always outranks an unknown. Disqualifiers are explicit.
 - **Safe by design.** Atlas respects robots.txt, rate-limits each host, collects only role-based
   emails (no personal contact scraping), and produces outreach as drafts only. The one tool that
   writes to an external system (HubSpot) is flagged, and autopilot withholds it unless you opt in.

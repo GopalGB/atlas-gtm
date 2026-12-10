@@ -22,8 +22,8 @@ any `possible_conflicts` explicitly.
 ## Lead generation
 
 `discover_companies` → `enrich_company` (per domain) → `score_company` / `score_accounts` with an
-ICP → `export_accounts`. Scores include reasons and missing data. Report both, and don't present
-missing data as negative.
+ICP → `export_accounts`. Scores include reasons and missing data. Report both. Unknown data scores neutral
+(half credit), so say what is missing rather than treating it as a negative.
 
 ## Outreach
 

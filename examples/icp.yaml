@@ -1,5 +1,5 @@
 # Ideal customer profile used by `atlas score` / score_company / score_accounts.
-# Every field is optional; unknown data never counts against a lead.
+# Every field is optional; unknown data scores neutral (half credit) and is listed under missing_data.
 name: fintech-fraud-api
 keywords: ["fraud", "payments", "fintech", "lending", "marketplace", "chargebacks"]
 negative_keywords: ["agency", "consulting firm"]

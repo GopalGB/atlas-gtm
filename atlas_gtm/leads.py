@@ -91,7 +91,20 @@ _PHONE_PREFIX = {"+91": "IN", "+44": "GB", "+49": "DE", "+33": "FR", "+61": "AU"
 _COUNTRY_NAMES = {"india": "IN", "united states": "US", "usa": "US", "united kingdom": "GB", "germany": "DE",
                   "france": "FR", "canada": "CA", "australia": "AU", "singapore": "SG", "united arab emirates": "AE",
                   "netherlands": "NL", "spain": "ES", "italy": "IT", "sweden": "SE", "brazil": "BR", "japan": "JP",
-                  "ireland": "IE", "switzerland": "CH", "israel": "IL"}
+                  "ireland": "IE", "switzerland": "CH", "israel": "IL", "malaysia": "MY", "indonesia": "ID",
+                  "philippines": "PH", "pakistan": "PK", "mexico": "MX", "new zealand": "NZ", "south africa": "ZA",
+                  "poland": "PL", "portugal": "PT", "denmark": "DK", "norway": "NO", "finland": "FI", "estonia": "EE"}
+# Major hubs that show up as ATS job locations without a country name.
+_CITY_COUNTRY = {"bengaluru": "IN", "bangalore": "IN", "mumbai": "IN", "gurugram": "IN", "gurgaon": "IN",
+                 "new delhi": "IN", "delhi": "IN", "hyderabad": "IN", "pune": "IN", "chennai": "IN", "noida": "IN",
+                 "san francisco": "US", "new york": "US", "seattle": "US", "austin": "US", "boston": "US",
+                 "los angeles": "US", "chicago": "US", "denver": "US", "atlanta": "US", "miami": "US",
+                 "london": "GB", "manchester": "GB", "berlin": "DE", "munich": "DE", "paris": "FR", "toronto": "CA",
+                 "vancouver": "CA", "sydney": "AU", "melbourne": "AU", "dubai": "AE", "abu dhabi": "AE",
+                 "amsterdam": "NL", "dublin": "IE", "tel aviv": "IL", "tokyo": "JP", "kuala lumpur": "MY",
+                 "jakarta": "ID", "sao paulo": "BR", "são paulo": "BR", "stockholm": "SE", "zurich": "CH",
+                 "warsaw": "PL", "lisbon": "PT", "copenhagen": "DK", "madrid": "ES", "barcelona": "ES"}
+_ISO2 = set(_COUNTRY_NAMES.values()) | {"GB", "US"}
 
 
 def _page_match(path: str, low_text: str, sub: str, kind: str, paths, texts) -> int | None:
@@ -142,27 +155,70 @@ def _employees(value) -> tuple[int | None, int | None]:
     return min(nums), max(nums)
 
 
-def _country_hints(domain: str, facts: dict, phones: list[str], text: str) -> list[str]:
-    hints: list[str] = []
+def _address_countries(addr) -> list[str]:
+    """ISO codes from a schema.org address (dict, list of dicts, or free text)."""
+    out: list[str] = []
+    for item in addr if isinstance(addr, list) else [addr]:
+        if isinstance(item, dict):
+            country = item.get("addressCountry")
+            if isinstance(country, dict):
+                country = country.get("name") or country.get("identifier")
+            country = str(country or "").strip()
+            if country.upper() in _ISO2 or (len(country) == 2 and country.isalpha()):
+                out.append("GB" if country.upper() == "UK" else country.upper())
+            elif country.lower() in _COUNTRY_NAMES:
+                out.append(_COUNTRY_NAMES[country.lower()])
+            text = " ".join(str(v) for v in item.values()).lower()
+        else:
+            text = str(item or "").lower()
+        out.extend(code for name, code in _COUNTRY_NAMES.items() if re.search(rf"\b{name}\b", text))
+    return list(dict.fromkeys(out))
+
+
+def _location_country(location: str) -> str | None:
+    loc = location.lower()
+    for name, code in _COUNTRY_NAMES.items():
+        if re.search(rf"\b{name}\b", loc):
+            return code
+    for city, code in _CITY_COUNTRY.items():
+        if re.search(rf"\b{city}\b", loc):
+            return code
+    return None
+
+
+def _country_votes(domain: str, facts: dict, phones: list[str], text: str,
+                   job_locations: dict[str, int] | None = None) -> Counter:
+    """Weighted evidence for where a company operates: structured address 3, job locations
+    (one per open role, capped at 6), country TLD 2, phone prefix 1, footer text 1."""
+    votes: Counter = Counter()
     tld = domain.rsplit(".", 1)[-1]
     if tld in _COUNTRY_TLDS:
-        hints.append(_COUNTRY_TLDS[tld])
-    addr = facts.get("address")
-    addr_text = str(addr).lower() if addr else ""
-    for name, code in _COUNTRY_NAMES.items():
-        if name in addr_text:
-            hints.append(code)
+        votes[_COUNTRY_TLDS[tld]] += 2
+    for code in _address_countries(facts.get("address")):
+        votes[code] += 3
     for phone in phones:
         p = phone.replace(" ", "")
         for prefix in sorted(_PHONE_PREFIX, key=len, reverse=True):
             if p.startswith(prefix):
-                hints.append(_PHONE_PREFIX[prefix])
+                votes[_PHONE_PREFIX[prefix]] += 1
                 break
     tail = text[-3000:].lower()  # footers often carry the registered address
     for name, code in _COUNTRY_NAMES.items():
         if re.search(rf"\b{name}\b", tail):
-            hints.append(code)
-    return list(dict.fromkeys(hints))
+            votes[code] += 1
+    job_counts: Counter = Counter()
+    for loc, n in (job_locations or {}).items():
+        code = _location_country(loc)
+        if code:
+            job_counts[code] += n
+    for code, n in job_counts.items():
+        votes[code] += min(int(n), 6)
+    return votes
+
+
+def _country_hints(domain: str, facts: dict, phones: list[str], text: str,
+                   job_locations: dict[str, int] | None = None) -> list[str]:
+    return [c for c, _ in _country_votes(domain, facts, phones, text, job_locations).most_common()]
 
 
 def _pricing_signals(text: str) -> dict:
@@ -186,19 +242,34 @@ _ATS_PATTERNS = {
     "ashby": re.compile(r"jobs\.ashbyhq\.com/([A-Za-z0-9_.%-]+)"),
     "workable": re.compile(r"apply\.workable\.com/([A-Za-z0-9_-]+)"),
 }
-_DEPARTMENTS = {
-    "engineering": ("engineer", "developer", "devops", "sre", "architect", "backend", "frontend", "full stack", "mobile", "qa", "platform"),
-    "data/ai": ("data", "machine learning", "ml ", "ai ", "analytics", "scientist"),
-    "sales": ("account executive", "sales", "sdr", "bdr", "business development", "account manager", "partnership"),
-    "marketing": ("marketing", "growth", "content", "seo", "brand", "demand gen", "communications", "pr "),
+_DEPARTMENTS = {  # checked in order: specific role families first
+    "product": ("product manager", "product owner", "head of product", "product lead", "product management"),
+    "people": ("recruit", "talent", "people", "hr ", "hrbp", "human resources", "hr business partner"),
     "customer success": ("customer success", "support", "implementation", "onboarding", "solutions engineer", "customer experience"),
-    "product": ("product manager", "product owner", "head of product", "product lead"),
+    "sales": ("account executive", "sales", "sdr", "bdr", "business development", "account manager", "partnership"),
+    "security": ("security",),
+    "engineering": ("engineer", "enginer", "developer", "devops", "sre", "architect", "backend", "frontend", "full stack",
+                    "mobile", "qa", "platform", "database", "dba"),
+    "data/ai": ("data", "machine learning", "ml ", "ai ", "analytics", "scientist"),
+    "marketing": ("marketing", "growth", "content", "seo", "brand", "demand gen", "communications", "pr "),
     "design": ("designer", "ux", "ui ", "design"),
     "finance": ("finance", "accountant", "controller", "fp&a", "treasury"),
-    "people": ("recruit", "talent", "people", "hr ", "human resources"),
     "legal/compliance": ("legal", "counsel", "compliance", "risk", "privacy"),
-    "security": ("security",),
     "operations": ("operations", "revops", "revenue operations", "bizops", "supply chain"),
+}
+
+
+# department -> (min open roles, how the signal reads after "<company> is ...")
+_SIGNAL_RULES = {
+    "sales": (3, "scaling its sales team"),
+    "marketing": (2, "investing in marketing"),
+    "engineering": (4, "growing engineering"),
+    "product": (3, "expanding product management"),
+    "data/ai": (3, "investing in data and AI"),
+    "legal/compliance": (2, "expanding risk and compliance"),
+    "security": (2, "investing in security"),
+    "customer success": (3, "scaling customer success"),
+    "operations": (3, "building out operations"),
 }
 
 
@@ -273,12 +344,10 @@ def hiring_signals(domain: str, html_hint: str = "", guess: bool = True) -> dict
     by_dept = Counter(_department(j["title"]) for j in jobs)
     locations = Counter(str(j.get("location")) for j in jobs if j.get("location"))
     signals = []
-    if by_dept.get("sales", 0) >= 3:
-        signals.append(f"scaling sales team ({by_dept['sales']} open sales roles)")
-    if by_dept.get("marketing", 0) >= 2:
-        signals.append(f"investing in marketing ({by_dept['marketing']} roles)")
-    if by_dept.get("engineering", 0) >= 5:
-        signals.append(f"engineering growth ({by_dept['engineering']} roles)")
+    for dept, (minimum, phrase) in _SIGNAL_RULES.items():
+        n = by_dept.get(dept, 0)
+        if n >= minimum:
+            signals.append(f"{phrase} ({n} open roles)")
     if any("revops" in j["title"].lower() or "revenue operations" in j["title"].lower() for j in jobs):
         signals.append("hiring RevOps (GTM tooling decisions likely)")
     if any(re.search(r"\b(first|founding)\b", j["title"].lower()) for j in jobs):
@@ -345,7 +414,8 @@ def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True,
         "description": page.description or (facts.get("description") or ""),
         "facts": {k: v for k, v in facts.items() if k in ("legalName", "foundingDate", "numberOfEmployees", "address", "founder")},
         "employees": {"min": lo, "max": hi} if lo or hi else None,
-        "country_hints": _country_hints(domain, facts, page.phones, texts.get("about", "") + page.text),
+        "country": None,
+        "country_hints": [],
         "gtm_motion": gtm or ["unknown"],
         "pages": pages,
         "pricing": _pricing_signals(texts["pricing"]) if "pricing" in texts else None,
@@ -355,9 +425,14 @@ def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True,
         "phones": page.phones[:3],
         "headings": [h for _, h in page.headings[:12]],
         "text_sample": truncate(page.text, 1500),
+        "about_sample": truncate(texts.get("about", ""), 1500),
     }
     if include_hiring:
         profile["hiring"] = hiring_signals(domain, html_hint=all_html)
+    votes = _country_votes(domain, facts, page.phones, texts.get("about", "") + page.text,
+                           (profile.get("hiring") or {}).get("top_locations"))
+    profile["country_hints"] = [c for c, _ in votes.most_common()]
+    profile["country"] = profile["country_hints"][0] if votes else None
     if save:
         Workspace(get_settings().workspace).upsert_account(domain, profile["name"], profile)
     return profile
@@ -365,7 +440,13 @@ def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True,
 
 # ---------------------------------------------------------------------- scoring
 def _contains(text: str, term: str) -> bool:
-    return re.search(rf"(?<![a-z0-9]){re.escape(term.lower())}(?![a-z0-9])", text) is not None
+    """Whole-word match that tolerates a plural/singular difference ("payment" ~ "payments")."""
+    t = term.lower().strip()
+    base = t[:-1] if len(t) > 3 and t.endswith("s") and not t.endswith("ss") else t
+    return re.search(rf"(?<![a-z0-9]){re.escape(base)}(?:s|es)?(?![a-z0-9])", text) is not None
+
+
+NEUTRAL = 0.5  # unknown data: a verified match beats it, a verified mismatch scores below it
 
 
 def score_company(profile: dict, icp: ICP) -> dict:
@@ -373,7 +454,7 @@ def score_company(profile: dict, icp: ICP) -> dict:
         return {"domain": profile.get("domain"), "score": 0, "tier": "D", "reasons": ["enrichment failed"], "missing_data": []}
     corpus = " ".join([
         profile.get("title", ""), profile.get("description", ""), " ".join(profile.get("headings", [])),
-        profile.get("text_sample", ""),
+        profile.get("text_sample", ""), profile.get("about_sample", ""),
     ]).lower()
     tech_names = {t["name"].lower() for t in profile.get("tech", [])}
     comps: dict[str, float] = {}
@@ -404,8 +485,9 @@ def score_company(profile: dict, icp: ICP) -> dict:
             wanted.add("US/CA")
         if hints:
             comps["geo"] = 1.0 if hints & wanted else 0.0
-            reasons.append(f"location hints {sorted(hints)}")
+            reasons.append(f"location hints {profile.get('country_hints')}")
         else:
+            comps["geo"] = NEUTRAL
             missing.append("location")
 
     if icp.min_employees or icp.max_employees:
@@ -416,6 +498,7 @@ def score_company(profile: dict, icp: ICP) -> dict:
             comps["size"] = 1.0 if ok else 0.0
             reasons.append(f"employees {lo}-{hi}")
         else:
+            comps["size"] = NEUTRAL
             missing.append("employee count")
 
     if icp.require_pages:
@@ -434,6 +517,7 @@ def score_company(profile: dict, icp: ICP) -> dict:
             comps["hiring"] = 0.0
             reasons.append("no open roles found on public ATS boards")
         else:
+            comps["hiring"] = NEUTRAL
             missing.append("hiring data")
 
     if icp.gtm_motion:
