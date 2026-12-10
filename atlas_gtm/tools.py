@@ -331,7 +331,7 @@ def outreach_sequence(domain: str, offer: Offer, sequence: Literal["cold_4_step"
 
     Args:
         domain: Target company domain.
-        offer: What you sell (product, value_prop, proof_point, cta, sender_name, sender_company).
+        offer: What you sell (product, value_prop, proof_point, cta, sender_name, sender_company, optional pain).
         sequence: Template: 'cold_4_step', 'trigger_based' or 'linkedin_connect'.
         first_name: Prospect first name (left as a merge field if empty).
         segment: How you describe their segment, e.g. 'fintech'.

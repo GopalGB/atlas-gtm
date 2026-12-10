@@ -151,7 +151,9 @@ class Fetcher:
         """Send once; on 429/503 wait out a short Retry-After (<= MAX_RETRY_WAIT_S) and retry once."""
         resp, wait = self._send_once(method, url, params=params, headers=headers, json_body=json_body,
                                      max_bytes=max_bytes)
-        if resp.status == 0 and (resp.error or "").split(":")[0] in TRANSIENT_ERRORS:
+        err = (resp.error or "").split(":")[0]
+        # A POST may already have been received when the connection dropped: only retry it if it never connected.
+        if resp.status == 0 and err in TRANSIENT_ERRORS and (method == "GET" or err == "ConnectError"):
             time.sleep(TRANSIENT_RETRY_WAIT_S)
             resp, wait = self._send_once(method, url, params=params, headers=headers, json_body=json_body,
                                          max_bytes=max_bytes)

@@ -160,3 +160,15 @@ def test_timeouts_are_not_retried(make_fetcher):
     f = make_fetcher(handler)
     r = f.get("https://api.example.com/slow", check_robots=False)
     assert not r.ok and r.error.startswith("ReadTimeout") and len(calls) == 1
+
+
+def test_post_is_not_resent_after_a_mid_request_drop(make_fetcher):
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        raise httpx.RemoteProtocolError("server disconnected", request=request)
+
+    f = make_fetcher(handler)
+    r = f.post_json("https://api.example.com/create", {"name": "x"}, use_cache=False)
+    assert not r.ok and len(calls) == 1
