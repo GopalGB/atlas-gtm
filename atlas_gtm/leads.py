@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -36,10 +37,14 @@ NON_COMPANY_DOMAINS = {
     # share buttons, app stores, link shorteners, developer docs
     "whatsapp.com", "wa.me", "t.me", "telegram.org", "pinterest.com", "tiktok.com", "threads.net", "bit.ly",
     "discord.gg", "react.dev", "npmjs.com", "pypi.org", "stackoverflow.com", "w3.org", "mozilla.org",
-    # hosting platforms: the root domain is the host, not the company
+}
+# Hosting platforms: the registrable domain is the host, and each subdomain is somebody's site.
+HOSTING_PLATFORMS = {
     "vercel.app", "netlify.app", "github.io", "herokuapp.com", "pages.dev", "web.app", "firebaseapp.com",
     "onrender.com", "fly.dev", "notion.site", "wordpress.com", "blogspot.com", "wixsite.com", "framer.website",
+    "webflow.io", "carrd.co", "super.site", "replit.app", "streamlit.app", "glitch.me", "azurewebsites.net",
 }
+NON_COMPANY_DOMAINS |= HOSTING_PLATFORMS
 
 # Publishers and directories: never a candidate themselves, but their "top N startups" articles are
 # read for the companies they link to.
@@ -59,12 +64,23 @@ MIN_GITHUB_STARS = 200  # below this a repo is usually a demo, not a company
 
 
 def root_domain(url_or_domain: str) -> str:
-    host = urlsplit(url_or_domain if "//" in url_or_domain else "https://" + url_or_domain).netloc.lower()
-    host = host.split(":")[0].removeprefix("www.")
+    """Registrable domain of a URL or host: 'https://blog.acme.co.uk/x' -> 'acme.co.uk'.
+    IP addresses and single-label hosts come back unchanged, and a site on a hosting platform
+    keeps its own subdomain ('acme.vercel.app'), since 'vercel.app' is not the company."""
+    text = url_or_domain.strip()
+    host = (urlsplit(text if "//" in text else "https://" + text).hostname or "").removeprefix("www.")
     parts = host.split(".")
-    if len(parts) >= 3 and len(parts[-1]) == 2 and parts[-2] in _MULTI_TLD_SECOND:
+    if len(parts) < 3 or ":" in host or all(p.isdigit() for p in parts):
+        return host
+    if ".".join(parts[-2:]) in HOSTING_PLATFORMS:
         return ".".join(parts[-3:])
-    return ".".join(parts[-2:]) if len(parts) >= 2 else host
+    if len(parts[-1]) == 2 and parts[-2] in _MULTI_TLD_SECOND:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+def _not_a_company(domain: str, skip: set[str]) -> bool:
+    return domain in skip or domain.split(".", 1)[-1] in HOSTING_PLATFORMS
 
 
 # ---------------------------------------------------------------------- ICP
@@ -303,41 +319,45 @@ def _department(title: str) -> str:
     return "other"
 
 
-def _ats_jobs(ats: str, token: str) -> list[dict]:
+_ATS_ENDPOINTS = {
+    "greenhouse": "https://boards-api.greenhouse.io/v1/boards/{token}/jobs",
+    "lever": "https://api.lever.co/v0/postings/{token}?mode=json",
+    "ashby": "https://api.ashbyhq.com/posting-api/job-board/{token}",
+    "workable": "https://apply.workable.com/api/v1/widget/accounts/{token}",
+}
+
+
+def _ats_jobs(ats: str, token: str) -> list[dict] | None:
+    """Open roles on a public job board. None means the board does not exist or could not be read,
+    which is different from a board that exists and lists nothing."""
+    r = fetcher().get(_ATS_ENDPOINTS[ats].format(token=token), check_robots=False, max_bytes=40_000_000)
+    if not r.ok:
+        return None
     try:
-        return _ats_jobs_unsafe(ats, token)
+        return _parse_ats(ats, r.json())
     except (ValueError, KeyError, TypeError, AttributeError):
-        return []
+        return None
 
 
-def _ats_jobs_unsafe(ats: str, token: str) -> list[dict]:
-    f = _ApiFetcher()
+def _parse_ats(ats: str, data) -> list[dict]:
     jobs: list[dict] = []
     if ats == "greenhouse":
-        r = f.get(f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs", check_robots=False)
-        if r.ok:
-            for j in r.json().get("jobs", []):
-                jobs.append({"title": j.get("title", ""), "location": (j.get("location") or {}).get("name"),
-                             "url": j.get("absolute_url"), "updated": j.get("updated_at")})
+        for j in data.get("jobs", []):
+            jobs.append({"title": j.get("title", ""), "location": (j.get("location") or {}).get("name"),
+                         "url": j.get("absolute_url"), "updated": j.get("updated_at")})
     elif ats == "lever":
-        r = f.get(f"https://api.lever.co/v0/postings/{token}", params={"mode": "json"}, check_robots=False)
-        if r.ok:
-            for j in r.json():
-                cats = j.get("categories") or {}
-                jobs.append({"title": j.get("text", ""), "location": cats.get("location"), "team": cats.get("team"),
-                             "url": j.get("hostedUrl"), "updated": j.get("createdAt")})
+        for j in data:
+            cats = j.get("categories") or {}
+            jobs.append({"title": j.get("text", ""), "location": cats.get("location"), "team": cats.get("team"),
+                         "url": j.get("hostedUrl"), "updated": j.get("createdAt")})
     elif ats == "ashby":
-        r = f.get(f"https://api.ashbyhq.com/posting-api/job-board/{token}", check_robots=False)
-        if r.ok:
-            for j in r.json().get("jobs", []):
-                jobs.append({"title": j.get("title", ""), "location": j.get("location"), "team": j.get("department") or j.get("team"),
-                             "url": j.get("jobUrl"), "updated": j.get("publishedAt"), "remote": j.get("isRemote")})
+        for j in data.get("jobs", []):
+            jobs.append({"title": j.get("title", ""), "location": j.get("location"), "team": j.get("department") or j.get("team"),
+                         "url": j.get("jobUrl"), "updated": j.get("publishedAt"), "remote": j.get("isRemote")})
     elif ats == "workable":
-        r = f.get(f"https://apply.workable.com/api/v1/widget/accounts/{token}", check_robots=False)
-        if r.ok:
-            for j in r.json().get("jobs", []):
-                jobs.append({"title": j.get("title", ""), "location": j.get("city") or j.get("country"),
-                             "team": j.get("department"), "url": j.get("url"), "updated": j.get("published_on")})
+        for j in data.get("jobs", []):
+            jobs.append({"title": j.get("title", ""), "location": j.get("city") or j.get("country"),
+                         "team": j.get("department"), "url": j.get("url"), "updated": j.get("published_on")})
     return jobs
 
 
@@ -355,14 +375,26 @@ def hiring_signals(domain: str, html_hint: str = "", guess: bool = True) -> dict
     used = None
     for ats, token, matched_by in boards:
         found = _ats_jobs(ats, token)
-        # A link on the site is authoritative; for guessed tokens keep the largest board.
-        if found and len(found) > len(jobs):
+        if found is None:
+            continue
+        linked = matched_by == "link-on-site"
+        # A link on the site is authoritative, even when the board is empty. A guessed token only
+        # counts when it has roles (an empty board under that name may be anyone's): keep the largest.
+        if len(found) > len(jobs) or (linked and used is None):
             jobs, used = found, {"ats": ats, "token": token, "matched_by": matched_by}
-            if matched_by == "link-on-site":
-                break
-    if not jobs:
+        if linked and found:
+            break
+    if used is None:
         return {"domain": domain, "open_roles": 0, "ats": None,
-                "note": "no public ATS board found (company may use another ATS or not be hiring)"}
+                "note": "no public job board found (the company may use another ATS, or not be hiring): "
+                        "hiring is unknown, not zero"}
+    # A guessed board is only as good as the name match, unless its postings live on the company's domain.
+    verified = used["matched_by"] == "link-on-site" or any(
+        root_domain(j["url"]) == domain for j in jobs if j.get("url"))
+    used["board_verified"] = verified
+    if not jobs:
+        return {"domain": domain, "open_roles": 0, **used, "by_department": {}, "top_locations": {}, "signals": [],
+                "sample_titles": [], "note": "the company's job board lists no open roles"}
     by_dept = Counter(_department(j["title"]) for j in jobs)
     locations = Counter(str(j.get("location")) for j in jobs if j.get("location"))
     signals = []
@@ -382,25 +414,26 @@ def hiring_signals(domain: str, html_hint: str = "", guess: bool = True) -> dict
         "top_locations": dict(locations.most_common(5)),
         "signals": signals,
         "sample_titles": [j["title"] for j in jobs[:15]],
+        **({} if verified else {"note": f"board found by guessing the token '{used['token']}' from the domain; "
+                                        "check it is this company before quoting these roles"}),
     }
-
-
-class _ApiFetcher:
-    """Job-board APIs are documented public JSON endpoints and can be large (descriptions)."""
-
-    def get(self, url: str, params: dict | None = None, check_robots: bool = False):
-        return fetcher().get(url, params=params, check_robots=False, max_bytes=40_000_000)
 
 
 # ---------------------------------------------------------------------- enrichment
 def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True, save: bool = True) -> dict:
     domain = root_domain(domain)
+    if not domain:
+        return {"domain": domain, "ok": False, "error": "not a domain or URL"}
     f = fetcher()
     home = f.get(f"https://{domain}")
-    if not home.ok:
+    if not home.ok and "." in domain and not domain.replace(".", "").isdigit():
+        first = home
         home = f.get(f"https://www.{domain}")
+        if not home.ok:
+            home = first  # the bare domain's error is the one worth reporting
     if not home.ok:
-        return {"domain": domain, "ok": False, "error": home.error}
+        hint = " (the site refuses automated clients)" if home.status in (401, 403) else ""
+        return {"domain": domain, "ok": False, "error": f"could not read https://{domain}: {home.error}{hint}"}
     page = parse_html(home.text, home.url)
     pages = _find_pages(page)
 
@@ -473,7 +506,9 @@ NEUTRAL = 0.5  # unknown data: a verified match beats it, a verified mismatch sc
 
 def score_company(profile: dict, icp: ICP) -> dict:
     if not profile.get("ok", True):
-        return {"domain": profile.get("domain"), "score": 0, "tier": "D", "reasons": ["enrichment failed"], "missing_data": []}
+        # Not a score of zero: we know nothing about a company whose site could not be read.
+        return {"ok": False, "domain": profile.get("domain"),
+                "error": f"not scored, enrichment failed: {profile.get('error') or 'unknown error'}"}
     corpus = " ".join([
         profile.get("title", ""), profile.get("description", ""), " ".join(profile.get("headings", [])),
         profile.get("text_sample", ""), profile.get("about_sample", ""),
@@ -530,15 +565,13 @@ def score_company(profile: dict, icp: ICP) -> dict:
 
     hiring = profile.get("hiring")
     if icp.hiring_departments:
-        if hiring and hiring.get("open_roles"):
+        if hiring and hiring.get("ats"):  # a job board was read, so the count is a fact (even when zero)
             by = hiring.get("by_department", {})
             n = sum(v for k, v in by.items() if any(d.lower() in k for d in icp.hiring_departments))
             comps["hiring"] = min(1.0, n / 5)
-            reasons.append(f"{n} open roles in {icp.hiring_departments} ({hiring.get('open_roles')} total)")
-        elif hiring is not None:
-            comps["hiring"] = 0.0
-            reasons.append("no open roles found on public ATS boards")
-        else:
+            guessed = "" if hiring.get("board_verified", True) else ", board matched by a guessed token"
+            reasons.append(f"{n} open roles in {icp.hiring_departments} ({hiring.get('open_roles')} total{guessed})")
+        else:  # no board found: the company may hire through another ATS
             comps["hiring"] = NEUTRAL
             missing.append("hiring data")
 
@@ -600,7 +633,7 @@ def _companies_in_list(url: str, max_links: int = 25) -> list[tuple[str, str]]:
     out: dict[str, str] = {}
     for link, text in page.links:
         dom = root_domain(link)
-        if not dom or dom == own or dom in NON_COMPANY_DOMAINS or "." not in dom:
+        if not dom or dom == own or "." not in dom or _not_a_company(dom, NON_COMPANY_DOMAINS):
             continue
         parts = urlsplit(link)
         if parts.netloc.lower().endswith(_INSTITUTION_SUFFIX) or _ARTICLE_PATH.search(parts.path) \
@@ -630,7 +663,7 @@ def discover_companies(query: str, sources: list[str] | None = None, limit: int 
         if dom in LIST_PUBLISHERS and dom not in excluded and _LIST_TITLE.search(r.get("title") or ""):
             lists.append({"url": r["url"], "title": r.get("title", "")[:120]})
             continue
-        if not dom or "." not in dom or dom in skip or dom in seen:
+        if not dom or "." not in dom or dom in seen or _not_a_company(dom, skip):
             continue
         extra = r.get("extra") or {}
         if r.get("source") == "github" and (extra.get("stars") or 0) < MIN_GITHUB_STARS:
@@ -648,7 +681,7 @@ def discover_companies(query: str, sources: list[str] | None = None, limit: int 
             if len(seen) >= limit:
                 break
             for dom, text in _companies_in_list(lst["url"]):
-                if dom in skip or dom in seen:
+                if dom in seen or _not_a_company(dom, skip):
                     continue
                 seen[dom] = {"domain": dom, "name_hint": text[:100], "found_via": "list",
                              "evidence": {"url": lst["url"], "snippet": f"listed in: {lst['title']}"}}
@@ -690,13 +723,11 @@ def export_accounts(min_score: float = 0, fmt: str = "csv", path: str | None = N
         writer = csv.DictWriter(buf, fieldnames=EXPORT_COLUMNS)
         writer.writeheader()
         writer.writerows(rows)
-        with open(out_path, "w", newline="") as fh:
+        with open(out_path, "w", newline="", encoding="utf-8") as fh:
             fh.write(buf.getvalue())
     else:
-        import json
-
-        with open(out_path, "w") as fh:
-            json.dump(rows, fh, indent=2)
+        with open(out_path, "w", encoding="utf-8") as fh:
+            json.dump(rows, fh, indent=2, ensure_ascii=False)
     return {"path": out_path, "rows": len(rows)}
 
 
@@ -753,4 +784,8 @@ def push_to_hubspot(domains: list[str], *, client=None) -> dict:
     finally:
         if own:
             client.close()
-    return {"ok": all(r["ok"] for r in results), "results": results}
+    failed = [r["domain"] for r in results if not r["ok"]]
+    if failed:
+        return {"ok": False, "error": f"{len(failed)} of {len(results)} pushes failed: {', '.join(failed)}",
+                "results": results}
+    return {"ok": True, "results": results}

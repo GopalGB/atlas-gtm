@@ -15,7 +15,7 @@ def _load_dotenv(path: Path = Path(".env")) -> None:
     """Minimal .env loader so we don't need python-dotenv. Existing env vars win."""
     if not path.is_file():
         return
-    for raw in path.read_text().splitlines():
+    for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue

@@ -1,3 +1,5 @@
+import re
+
 from atlas_gtm import leads, outreach
 from atlas_gtm.outreach import Offer
 
@@ -39,7 +41,7 @@ def test_trigger_sequence_has_no_unfilled_fields_without_pain_or_segment():
             assert "{{" not in step["body"] and "  " not in step["body"]
     with_pain = build_sequence(profile, offer.model_copy(update={"pain": "chargeback disputes"}), "trigger_based",
                                first_name="Priya", segment="fintech")
-    assert "chargeback disputes tends to follow" in with_pain["steps"][0]["body"]
+    assert "That usually puts chargeback disputes on the agenda." in with_pain["steps"][0]["body"]
 
 
 def test_find_pages_prefers_section_index():
@@ -65,3 +67,53 @@ def test_proof_point_keeps_proper_nouns_and_ubiquitous_tech_is_not_a_hook():
     offer = Offer(product="Sentinel", value_prop="cut fraud", proof_point="A Series B lender cut chargebacks 38% on Sentinel.")
     body = build_sequence(profile, offer, "trigger_based", first_name="Priya")["steps"][1]["body"]
     assert "a Series B lender cut chargebacks 38% on Sentinel" in body
+
+
+FULL_OFFER = Offer(product="Sentinel Risk API", value_prop="cut fraud losses without adding checkout friction.",
+                   proof_point="A Series B lender cut chargebacks 38% in its first quarter on Sentinel.",
+                   sender_name="Alex", pain="chargeback disputes")
+
+
+def test_built_in_sequences_pass_their_own_linter_and_read_as_sentences():
+    p = leads.enrich_company("acmepay.io")
+    for name in outreach.SEQUENCES:
+        seq = outreach.build_sequence(p, FULL_OFFER, name, first_name="Priya", segment="fintech")
+        for step in seq["steps"]:
+            body = step["body"]
+            assert step["unfilled"] == [] and "  " not in body and ".." not in body, (name, body)
+            # the legal name stays out of the copy, and a name is never lowercased mid-sentence
+            assert "Inc." not in body and "acme Pay" not in body, (name, body)
+            # value_prop is a verb phrase: it must follow "to" or "helps ...", never stand as a noun
+            assert len(re.findall(r"(?:\bto|teams) cut fraud losses", body)) == body.count("cut fraud losses"), (name, body)
+            if step["lint"]:
+                assert step["lint"]["score"] >= 88, (name, step["day"], step["lint"]["issues"])
+    assert seq["hooks_used"] and all(h["hook"] for h in seq["hooks_used"])
+
+
+def test_sequence_without_evidence_says_so_and_does_not_invent_a_trigger():
+    bare = {"ok": True, "name": "Riskly Pvt. Ltd.", "domain": "riskly.in"}
+    seq = outreach.build_sequence(bare, FULL_OFFER, "trigger_based", first_name="Dev")
+    first, second = seq["steps"]
+    assert seq["hooks_used"] == [] and "no evidence-backed hook" in seq["warnings"][0]
+    assert first["unfilled"] == ["hook"] and first["subject"] == "idea for Riskly"
+    assert "on the agenda" not in first["body"]  # no trigger, so no "that usually puts ..." line
+    assert second["body"].count("Series B lender") == 1  # the proof point is not repeated as a second hook
+    assert second["body"].startswith("Hi Dev, following up on my last note.")
+
+    weak = {**bare, "tech": [{"name": "Stripe", "category": "payments", "evidence": "js.stripe.com"}]}
+    seq = outreach.build_sequence(weak, FULL_OFFER, "trigger_based", first_name="Dev")
+    assert "weaker hook" in seq["warnings"][0] and "on the agenda" not in seq["steps"][0]["body"]
+
+
+def test_display_name_and_lowercasing_rules():
+    assert [outreach.display_name(n) for n in ("Acme Pay Inc.", "Riskly Pvt. Ltd.", "Zeta GmbH", "Co", "Stripe")] == \
+        ["Acme Pay", "Riskly", "Zeta", "Co", "Stripe"]
+    assert outreach._lower_first("A Series B lender cut losses") == "a Series B lender cut losses"
+    assert outreach._lower_first("Razorpay cut losses") == "Razorpay cut losses"
+    assert outreach._lower_first("AI teams ship faster") == "AI teams ship faster"
+
+
+def test_follow_up_lint_allows_short_notes():
+    body = "Hi Priya, following up on my note. Is this a priority for your team this quarter?"
+    assert outreach.lint_email("re: hiring", body, "followup")["issues"] == []
+    assert any("cold emails" in i for i in outreach.lint_email("re: hiring", body, "cold")["issues"])

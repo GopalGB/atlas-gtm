@@ -287,3 +287,44 @@ def test_hubspot_updates_existing_domain_and_creates_new(monkeypatch):
     assert seen[1][3] == {"properties": {"name": "Acme", "domain": "acme.com", "description": "Anvils"}}
     assert seen[0][3]["filterGroups"][0]["filters"][0] == {"propertyName": "domain", "operator": "EQ",
                                                           "value": "acme.com"}
+
+
+def test_pdf_is_returned_as_text_and_cached(make_fetcher):
+    from .conftest import make_pdf
+
+    pdf = make_pdf(["The fraud detection market reached USD 55.98 billion in 2025, driven by real-",
+                    "time payments. Vendors expect 18% annual growth through 2030."])
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.path == "/scan.pdf":
+            return httpx.Response(200, content=b"%PDF-1.4 not really a pdf", headers={"content-type": "application/pdf"})
+        # served as a download, without a PDF content type
+        return httpx.Response(200, content=pdf, headers={"content-type": "application/octet-stream"})
+
+    f = make_fetcher(handler)
+    r = f.get("https://files.example.com/report", check_robots=False)
+    assert r.ok and r.content_type == "application/pdf" and r.meta["pages"] == 1
+    assert r.text == ("The fraud detection market reached USD 55.98 billion in 2025, driven by realtime payments. "
+                      "Vendors expect 18% annual growth through 2030.")
+    again = f.get("https://files.example.com/report", check_robots=False)
+    assert again.from_cache and again.text == r.text and again.meta == r.meta and len(calls) == 1
+
+    broken = f.get("https://files.example.com/scan.pdf", check_robots=False)
+    assert not broken.ok and "PDF" in broken.error
+
+
+def test_robots_rules_naming_atlas_are_honoured(make_fetcher, monkeypatch):
+    monkeypatch.setenv("ATLAS_RESPECT_ROBOTS", "true")
+    get_settings.cache_clear()
+
+    def handler(request):
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: AtlasGTM\nDisallow: /private/\n\nUser-agent: *\nDisallow:\n")
+        return httpx.Response(200, text="<html><body><p>hi</p></body></html>", headers={"content-type": "text/html"})
+
+    f = make_fetcher(handler)
+    assert f.get("https://site.example.com/public").ok
+    blocked = f.get("https://site.example.com/private/x")
+    assert not blocked.ok and blocked.error == "disallowed by robots.txt"

@@ -6,7 +6,9 @@ JSON schemas for any agent framework (`atlas tools schema --format anthropic|ope
 
 Calling convention for agents: results are always JSON objects
 `{"ok": true, "result": ...}` or `{"ok": false, "error": "..."}` - errors are data, never
-exceptions, so an agent can read them and adapt.
+exceptions, so an agent can read them and adapt. A tool that could not do its job (page not
+fetched, site unreachable, every search source down) is `ok: false` at the top level, never a
+failure tucked inside a successful result.
 """
 
 from __future__ import annotations
@@ -53,6 +55,14 @@ class ToolSpec:
 
 
 REGISTRY: dict[str, ToolSpec] = {}
+
+
+class ToolFailure(RuntimeError):
+    """Raise inside a tool to return `{"ok": false, "error": message, **context}` without a type prefix."""
+
+    def __init__(self, message: str, **context: Any) -> None:
+        super().__init__(message)
+        self.context = context
 
 
 def _parse_docstring(doc: str) -> tuple[str, dict[str, str]]:
@@ -118,9 +128,18 @@ def call(name: str, args: dict | None = None) -> dict:
     started = time.time()
     try:
         result = spec.fn(**{k: getattr(validated, k) for k in spec.args_model.model_fields})
+    except ToolFailure as e:
+        return {"ok": False, "error": str(e), **to_jsonable(e.context)}
     except Exception as e:  # tools report failures as data
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
-    return {"ok": True, "result": to_jsonable(result), "elapsed_s": round(time.time() - started, 2)}
+    result = to_jsonable(result)
+    if isinstance(result, dict) and "ok" in result:
+        # Tools built on fetches report their own status; lift it so there is one `ok` to check.
+        inner_ok = result.pop("ok")
+        if inner_ok is False:
+            error = result.pop("error", None) or "the tool reported a failure"
+            return {"ok": False, "error": str(error), **result}
+    return {"ok": True, "result": result, "elapsed_s": round(time.time() - started, 2)}
 
 
 def _ensure_loaded() -> None:

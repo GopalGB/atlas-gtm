@@ -95,9 +95,9 @@ class Workspace:
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / f"{slugify(kind, 20)}-{slugify(title)}.{ext}"
         if isinstance(content, (dict, list)):
-            path.write_text(json.dumps(content, indent=2, default=str))
+            path.write_text(json.dumps(content, indent=2, default=str), encoding="utf-8")
         else:
-            path.write_text(content)
+            path.write_text(content, encoding="utf-8")
         with self._lock:
             self._db.execute(
                 "INSERT INTO artifacts (run_id, kind, title, path, created_at) VALUES (?, ?, ?, ?, ?)",

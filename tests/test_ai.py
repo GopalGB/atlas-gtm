@@ -9,7 +9,14 @@ pytest.importorskip("anthropic")
 
 from atlas_gtm.ai.autopilot import run as autopilot_run  # noqa: E402
 from atlas_gtm.ai.client import LLM  # noqa: E402
-from atlas_gtm.ai.deep_research import DeepResearcher, GapReview, Plan, SubQuestion, Verdict, Verification  # noqa: E402
+from atlas_gtm.ai.deep_research import (  # noqa: E402
+    DeepResearcher,
+    GapReview,
+    Plan,
+    SubQuestion,
+    Verdict,
+    Verification,
+)
 from atlas_gtm.config import get_settings  # noqa: E402
 
 USAGE = NS(input_tokens=1000, output_tokens=200, cache_read_input_tokens=0, cache_creation_input_tokens=0,

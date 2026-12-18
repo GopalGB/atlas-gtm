@@ -18,6 +18,10 @@ def _text(result) -> dict:
     return json.loads(next(c.text for c in result.content if getattr(c, "type", "") == "text"))
 
 
+def _failed(result) -> bool:
+    return bool(getattr(result, "is_error", None) or getattr(result, "isError", None))  # mcp 2.x / 1.x
+
+
 async def _session_roundtrip(tmp_path):
     env = {**os.environ, "ATLAS_WORKSPACE": str(tmp_path / "ws")}
     params = StdioServerParameters(command=sys.executable, args=["-m", "atlas_gtm.mcp_server"], env=env)
@@ -31,8 +35,15 @@ async def _session_roundtrip(tmp_path):
             assert lint["ok"] and "score" in lint["result"]
             cred = _text(await session.call_tool("source_credibility", {"urls": ["https://arxiv.org/abs/1"]}))
             assert cred["result"]["sources"][0]["tier"] == "academic"
-            bad = _text(await session.call_tool("research_ledger", {"ledger_id": "missing"}))
-            assert bad["ok"] is False
+            # A failed call carries the same JSON contract and is flagged, so clients can tell it apart.
+            missing = await session.call_tool("research_ledger", {"ledger_id": "missing"})
+            assert _text(missing)["ok"] is False and "no ledger" in _text(missing)["error"] and _failed(missing)
+            assert not _failed(await session.call_tool("atlas_status", {}))
+            # Arguments the schema rejects are an error result too, not a protocol failure.
+            assert _failed(await session.call_tool("lint_email", {"subject": "x", "body": "y", "kind": "nope"}))
+            # Nested objects (an ICP) survive the trip as JSON objects.
+            scored = _text(await session.call_tool("score_accounts", {"icp": {"keywords": ["fraud"]}}))
+            assert scored == {"ok": True, "result": {"count": 0, "accounts": []}, "elapsed_s": scored["elapsed_s"]}
 
 
 def test_mcp_stdio_roundtrip(tmp_path):

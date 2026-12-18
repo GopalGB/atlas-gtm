@@ -20,35 +20,39 @@ class Offer(BaseModel):
     pain: str = Field("", description="The problem you solve, in the buyer's words, e.g. 'chargeback disputes'")
 
 
+# Templates. {{value_prop}} is a verb phrase ("cut chargebacks 30%"), so it always follows "to", "want to"
+# or "helps". Fields ending in _line are whole optional sentences that drop out when there is nothing to say.
 SEQUENCES: dict[str, list[dict]] = {
     "cold_4_step": [
         {"day": 0, "channel": "email", "subject": "{{hook_short}}",
          "body": "Hi {{first_name}},\n\n{{hook}}\n\nTeams like {{company}} usually come to us when they want to "
                  "{{value_prop}}. {{proof_point}}\n\n{{cta}}\n\n{{sender_name}}"},
         {"day": 3, "channel": "email", "subject": "re: {{hook_short}}",
-         "body": "Hi {{first_name}}, one more thought: {{hook_2}}\n\nIf {{value_prop}} isn't a priority right now, "
-                 "just say so and I'll close the loop.\n\n{{sender_name}}"},
+         "body": "Hi {{first_name}}, {{follow_up_line}}\n\nIs it a priority for your team to {{value_prop}} this "
+                 "quarter? If not, just say so and I'll close the loop.\n\n{{sender_name}}"},
         {"day": 7, "channel": "linkedin", "subject": "",
-         "body": "Hi {{first_name}} - I work with {{segment_teams}} on {{product}}. Saw {{hook_short_lower}}; would be good to connect."},
+         "body": "Hi {{first_name}} - I work with {{segment_teams}} on {{product}}.{{saw_line}} Would be good to connect."},
         {"day": 12, "channel": "email", "subject": "closing the loop",
-         "body": "Hi {{first_name}}, I haven't heard back so I'll assume the timing is off. If {{value_prop}} becomes "
-                 "a priority at {{company}}, I'm one reply away.\n\n{{sender_name}}"},
+         "body": "Hi {{first_name}}, you've been quiet, so the timing is probably off and this is my last note. "
+                 "If your team later needs to {{value_prop}}, a reply to this thread reaches me.\n\n"
+                 "Should I check back with you next quarter?\n\n{{sender_name}}"},
     ],
     "trigger_based": [
         {"day": 0, "channel": "email", "subject": "{{hook_short}}",
-         "body": "Hi {{first_name}},\n\n{{hook}}{{pain_line}}\n\n{{product}} helps "
+         "body": "Hi {{first_name}},\n\n{{hook}}{{pain_line}}\n\n{{product}} helps {{segment_teams}} "
                  "{{value_prop}}. {{proof_point}}\n\n{{cta}}\n\n{{sender_name}}"},
         {"day": 4, "channel": "email", "subject": "re: {{hook_short}}",
-         "body": "{{first_name}}, one more data point: {{hook_2}}\n\nHappy to share how {{proof_point_short}}.\n\n{{sender_name}}"},
+         "body": "Hi {{first_name}}, {{follow_up_line}}\n\n{{proof_offer_line}}Would a short call help you decide "
+                 "whether this fits {{company}}?\n\n{{sender_name}}"},
     ],
     "linkedin_connect": [
         {"day": 0, "channel": "linkedin", "subject": "",
-         "body": "Hi {{first_name}} - {{hook_short}} caught my eye. I help {{segment_teams}} {{value_prop}}. Open to connecting?"},
+         "body": "Hi {{first_name}} - I help {{segment_teams}} {{value_prop}}.{{saw_line}} Open to connecting?"},
     ],
 }
 
 _MERGE = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}")
-_OPTIONAL_FIELDS = {"pain_line"}  # may render as "" without counting as unfilled
+_OPTIONAL_FIELDS = {"pain_line", "saw_line", "proof_offer_line", "proof_point"}  # may render as ""
 
 
 def render(template: str, fields: dict) -> tuple[str, list[str]]:
@@ -63,35 +67,53 @@ def render(template: str, fields: dict) -> tuple[str, list[str]]:
         return str(val)
 
     text = _MERGE.sub(sub, template)
-    text = re.sub(r"[ \t]+\n", "\n", text).strip()
-    return text, sorted(set(missing))
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"(?<=\S)[ \t]{2,}", " ", text)  # an empty optional field can leave a double space
+    return text.strip(), sorted(set(missing))
 
 
 # On most websites, so they say nothing about the account.
 _UBIQUITOUS_TECH = {"Google Analytics", "Google Tag Manager", "Facebook Pixel", "Meta Pixel", "Hotjar", "Microsoft Clarity"}
 
 
+# Sentence openers that are safe to lowercase mid-sentence. Anything else may be a name ("Acme cut ...").
+_LOWERABLE = {"a", "an", "the", "our", "one", "we", "most", "many", "over", "after", "in", "on", "at", "since",
+              "customers", "teams", "companies", "clients", "users", "more", "nearly", "about", "every", "some"}
+_LEGAL_SUFFIX = re.compile(r",?\s+(inc|incorporated|llc|l\.l\.c|ltd|limited|corp|corporation|co|company|gmbh|ag|"
+                           r"s\.?a\.?|plc|pte\.?\s+ltd|pvt\.?\s+ltd|private\s+limited|pty\.?\s+ltd|b\.?v|oy|ab)\.?$", re.I)
+
+
 def _lower_first(text: str) -> str:
-    """Lowercase the first letter for mid-sentence use, keeping acronyms and proper nouns elsewhere."""
-    if len(text) > 1 and text[0].isupper() and not text[1].isupper():
+    """Lowercase a leading common word for mid-sentence use; names and acronyms are left alone."""
+    first = text.split(" ", 1)[0]
+    if first.lower() in _LOWERABLE and first[:1].isupper() and not first[1:2].isupper():
         return text[0].lower() + text[1:]
     return text
+
+
+def display_name(name: str) -> str:
+    """How you would say the company's name in an email: 'Acme Pay Inc.' -> 'Acme Pay'."""
+    short = _LEGAL_SUFFIX.sub("", (name or "").strip()).strip(" ,")
+    return short or (name or "").strip()
 
 
 def personalization_hooks(profile: dict, news: list[dict] | None = None) -> list[dict]:
     """Deterministic, evidence-backed opening lines from an enrichment profile (+ optional news results)."""
     hooks: list[dict] = []
-    name = profile.get("name") or profile.get("domain", "your team")
+    name = display_name(profile.get("name") or "") or profile.get("domain", "your team")
     hiring = profile.get("hiring") or {}
     if hiring.get("open_roles"):
         by = hiring.get("by_department", {})
         top_dept, n = next(((d, c) for d, c in by.items() if d != "other"), ("", 0))
         src = f"{hiring.get('ats')} job board"
+        if not hiring.get("board_verified", True):
+            src += " (matched by a guessed token: confirm it is this company's board)"
         if top_dept and n >= 2:
             hooks.append({"hook": f"Noticed {name} has {n} open {top_dept} roles right now.",
                           "hook_short": f"{name}'s {top_dept} hiring", "evidence": src, "type": "hiring"})
         for sig in hiring.get("signals", [])[:2]:
-            hooks.append({"hook": f"Looks like {name} is {sig}.", "hook_short": sig.split(" (")[0], "evidence": src, "type": "hiring"})
+            hooks.append({"hook": f"Looks like {name} is {sig}.", "hook_short": f"{name} is {sig.split(' (')[0]}",
+                          "evidence": src, "type": "hiring"})
     for t in profile.get("tech", [])[:12]:
         if t["category"] in {"payments", "marketing-automation", "crm", "abm", "chat", "ecommerce", "analytics"} \
                 and t["name"] not in _UBIQUITOUS_TECH:
@@ -100,10 +122,10 @@ def personalization_hooks(profile: dict, news: list[dict] | None = None) -> list
     pricing = profile.get("pricing") or {}
     if pricing.get("usage_based"):
         hooks.append({"hook": f"{name}'s pricing is usage-based, which usually makes cost predictability a hot topic.",
-                      "hook_short": "usage-based pricing", "evidence": (profile.get("pages") or {}).get("pricing"), "type": "pricing"})
+                      "hook_short": f"{name}'s usage-based pricing", "evidence": (profile.get("pages") or {}).get("pricing"), "type": "pricing"})
     if pricing.get("free_plan") and "sales-led" in (profile.get("gtm_motion") or []):
         hooks.append({"hook": f"{name} runs a free plan plus sales-assisted deals - a classic PLG-to-enterprise motion.",
-                      "hook_short": "PLG + sales motion", "evidence": (profile.get("pages") or {}).get("pricing"), "type": "gtm"})
+                      "hook_short": f"{name}'s PLG + sales motion", "evidence": (profile.get("pages") or {}).get("pricing"), "type": "gtm"})
     for item in (news or [])[:3]:
         if item.get("title"):
             hooks.append({"hook": f"Saw the news: \"{item['title']}\".", "hook_short": item["title"][:60],
@@ -117,19 +139,27 @@ def build_sequence(profile: dict, offer: Offer, sequence: str = "cold_4_step", f
         return {"ok": False, "error": f"unknown sequence; choose from {list(SEQUENCES)}"}
     pain = pain or offer.pain
     hooks = personalization_hooks(profile, news)
-    h1 = hooks[0] if hooks else {"hook": "", "hook_short": f"idea for {profile.get('name', '')}"}
-    h2 = hooks[1] if len(hooks) > 1 else {"hook": "", "hook_short": ""}
+    if sequence == "trigger_based":  # open with an event (hiring, news), not with a script tag on the site
+        hooks = sorted(hooks, key=lambda h: h["type"] not in ("hiring", "news"))
+    company = display_name(profile.get("name") or "") or profile.get("domain") or ""
+    h1 = hooks[0] if hooks else None
+    h2 = hooks[1] if len(hooks) > 1 else None
+    proof = offer.proof_point.strip()
+    topic = h1["hook_short"] if h1 else f"idea for {company}"
+    is_event = bool(h1) and h1["type"] in ("hiring", "news")
     fields = {
         "first_name": first_name or "{{first_name}}",
-        "company": profile.get("name") or profile.get("domain"),
-        "hook": h1["hook"], "hook_short": h1["hook_short"], "hook_short_lower": _lower_first(h1["hook_short"]),
-        "hook_2": h2["hook"] or offer.proof_point,
-        "product": offer.product, "value_prop": offer.value_prop, "proof_point": offer.proof_point,
-        "proof_point_short": _lower_first(offer.proof_point.rstrip(".")), "cta": offer.cta,
-        "sender_name": offer.sender_name, "segment": segment, "pain": pain,
-        # optional phrases: drop cleanly instead of leaving a raw merge field
-        "pain_line": f" When that happens, {pain} tends to follow." if pain else "",
+        "company": company,
+        "hook": h1["hook"] if h1 else "", "hook_short": topic,
+        "product": offer.product, "value_prop": offer.value_prop.strip().rstrip("."), "proof_point": proof,
+        "cta": offer.cta, "sender_name": offer.sender_name, "segment": segment, "pain": pain,
         "segment_teams": f"{segment} teams" if segment else "teams like yours",
+        # optional sentences: drop out cleanly instead of leaving a raw merge field or a repeated line
+        "follow_up_line": f"one more thought: {h2['hook']}" if h2
+        else f"following up on my note about {_lower_first(topic)}." if h1 else "following up on my last note.",
+        "saw_line": f" Saw {_lower_first(topic)}." if h1 else "",
+        "pain_line": f" That usually puts {pain} on the agenda." if pain and is_event else "",
+        "proof_offer_line": f"Happy to share how {_lower_first(proof.rstrip('.'))}. " if proof else "",
     }
     steps = []
     for step in SEQUENCES[sequence]:
@@ -137,8 +167,15 @@ def build_sequence(profile: dict, offer: Offer, sequence: str = "cold_4_step", f
         body, m2 = render(step["body"], fields)
         steps.append({**{k: step[k] for k in ("day", "channel")}, "subject": subject, "body": body,
                       "unfilled": sorted(set(m1 + m2) - {"first_name"}),
-                      "lint": lint_email(subject, body) if step["channel"] == "email" else None})
-    return {"ok": True, "sequence": sequence, "hooks_used": [h1, h2] if hooks else [], "all_hooks": hooks, "steps": steps,
+                      "lint": lint_email(subject, body, "cold" if step["day"] == 0 else "followup")
+                      if step["channel"] == "email" else None})
+    warnings = []
+    if not hooks:
+        warnings.append("no evidence-backed hook found for this account: write the opening line yourself ({{hook}})")
+    elif sequence == "trigger_based" and not is_event:
+        warnings.append("no trigger event (hiring, news) found; the opener uses a weaker hook")
+    return {"ok": True, "sequence": sequence, "hooks_used": [h for h in (h1, h2) if h], "all_hooks": hooks,
+            "steps": steps, "warnings": warnings,
             "note": "Drafts only. Review every claim, fill unfilled fields, and add an opt-out line where required."}
 
 
@@ -157,6 +194,8 @@ def lint_email(subject: str, body: str, kind: str = "cold") -> dict:
         issues.append("subject uses caps or '!'")
     if kind == "cold" and not 40 <= len(words) <= 160:
         issues.append(f"body is {len(words)} words; cold emails perform best around 50-125")
+    if kind == "followup" and not 15 <= len(words) <= 120:
+        issues.append(f"body is {len(words)} words; follow-ups work best short, around 20-80")
     low = (subject + " " + body).lower()
     hits = [t for t in SPAM_TRIGGERS if t in low]
     if hits:

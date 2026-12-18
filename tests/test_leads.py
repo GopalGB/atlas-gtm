@@ -1,7 +1,9 @@
 import csv
+import json
 
 from atlas_gtm import leads
 from atlas_gtm.leads import ICP, root_domain
+from atlas_gtm.outreach import personalization_hooks
 
 
 def test_root_domain():
@@ -140,3 +142,63 @@ def test_discovery_reads_publisher_lists_but_never_lists_publishers(isolated, mo
 
     excluded = leads.discover_companies("payment gateway startups India", limit=10, exclude_domains=["inc42.com"])
     assert excluded["lists_read"] == [] and [c["domain"] for c in excluded["candidates"]] == ["sentinel.dev"]
+
+
+def test_root_domain_keeps_hosts_that_have_no_parent_company():
+    assert root_domain("127.0.0.1:8000") == "127.0.0.1"
+    assert root_domain("http://localhost:3000/pricing") == "localhost"
+    assert root_domain("https://acme.vercel.app/docs") == "acme.vercel.app"
+    assert root_domain("HTTPS://WWW.Acme.COM/") == "acme.com"
+    assert root_domain("shop.acme.com.au") == "acme.com.au"
+
+
+def test_no_job_board_is_unknown_but_an_empty_linked_board_is_zero(isolated):
+    icp = ICP(keywords=["lenders"], hiring_departments=["sales"])
+    site = '<html><head><title>Riskly</title></head><body><main><p>Riskly helps lenders.</p>{link}</main></body></html>'
+
+    isolated.serve("https://riskly.in", site.format(link=""))
+    unknown = leads.enrich_company("riskly.in")
+    assert unknown["hiring"]["ats"] is None and "unknown" in unknown["hiring"]["note"]
+    s = leads.score_company(unknown, icp)
+    assert s["components"]["hiring"] == leads.NEUTRAL and "hiring data" in s["missing_data"]
+
+    isolated.serve("https://quietco.io", site.format(link='<a href="https://jobs.lever.co/quietco">Careers</a>'))
+    isolated.serve("https://api.lever.co/v0/postings/quietco?mode=json", "[]", content_type="application/json")
+    quiet = leads.enrich_company("quietco.io")
+    assert quiet["hiring"]["ats"] == "lever" and quiet["hiring"]["open_roles"] == 0 and quiet["hiring"]["board_verified"]
+    s = leads.score_company(quiet, icp)
+    assert s["components"]["hiring"] == 0.0 and "hiring data" not in s["missing_data"]
+
+
+def test_guessed_job_board_is_marked_until_its_postings_point_home(isolated):
+    jobs = {"jobs": [{"title": f"Account Executive {i}", "absolute_url": "https://boards.greenhouse.io/apollo/jobs/1",
+                      "location": {"name": "Austin"}} for i in range(3)]}
+    isolated.serve("https://boards-api.greenhouse.io/v1/boards/apollo/jobs", json.dumps(jobs), content_type="application/json")
+    guessed = leads.hiring_signals("apollo.io")
+    assert guessed["matched_by"] == "guessed-token" and guessed["board_verified"] is False and "guessing" in guessed["note"]
+    hooks = personalization_hooks({"name": "Apollo", "domain": "apollo.io", "hiring": guessed})
+    assert all("guessed token" in h["evidence"] for h in hooks)
+    scored = leads.score_company({"ok": True, "domain": "apollo.io", "name": "Apollo", "hiring": guessed},
+                                 ICP(hiring_departments=["sales"]))
+    assert "guessed token" in scored["reasons"][0]
+
+    for j in jobs["jobs"]:
+        j["absolute_url"] = "https://www.apollo.io/careers?gh_jid=1"
+    isolated.serve("https://boards-api.greenhouse.io/v1/boards/apollo/jobs", json.dumps(jobs), content_type="application/json")
+    confirmed = leads.hiring_signals("apollo.io")
+    assert confirmed["board_verified"] is True and "note" not in confirmed
+
+
+def test_enrichment_failure_reports_the_bare_domain_error(isolated):
+    isolated.serve("https://blocked.io", status=403)
+    out = leads.enrich_company("blocked.io")
+    assert out["ok"] is False and out["error"] == "could not read https://blocked.io: HTTP 403 (the site refuses automated clients)"
+    assert leads.score_company(out, ICP(keywords=["x"]))["ok"] is False
+    assert leads.enrich_company("")["ok"] is False
+
+
+def test_hosted_sites_are_not_discovery_candidates(isolated, monkeypatch):
+    results = [{"title": "Demo", "url": "https://fraud-demo.vercel.app/", "snippet": "", "source": "searxng"},
+               {"title": "Sentinel", "url": "https://sentinel.dev/", "snippet": "", "source": "searxng"}]
+    monkeypatch.setattr(leads, "search", lambda q, s, limit: {"results": results, "errors": {}})
+    assert [c["domain"] for c in leads.discover_companies("fraud api")["candidates"]] == ["sentinel.dev"]

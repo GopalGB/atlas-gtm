@@ -10,17 +10,18 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Literal
 
+from . import __version__
 from . import leads as _leads
 from . import outreach as _outreach
 from . import research as _research
 from . import seo as _seo
 from .config import get_settings
 from .credibility import score_source
-from .extract import parse_html, truncate
+from .extract import page_from_response, parse_html, truncate
 from .http import fetcher
 from .leads import ICP, root_domain
 from .outreach import Offer
-from .registry import tool
+from .registry import ToolFailure, tool
 from .search import configured_web_provider
 from .search import search as _search
 from .store import Workspace
@@ -29,6 +30,29 @@ from .techstack import detect
 
 def _ws() -> Workspace:
     return Workspace(get_settings().workspace)
+
+
+def _iso(ts: float | None) -> str | None:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if ts else None
+
+
+def _profile(domain: str) -> dict:
+    """The saved enrichment for a company, enriching it first if needed. A site that cannot be read
+    is a failure for the calling tool: there is nothing to score or to write about."""
+    acc = _ws().get_account(root_domain(domain))
+    profile = acc["data"] if acc else _leads.enrich_company(domain)
+    if not profile.get("ok", True):
+        raise ToolFailure(profile.get("error") or "enrichment failed", domain=profile.get("domain"))
+    return profile
+
+
+def _searched(out: dict) -> dict:
+    """A search where every source errored is a failed call, not an empty market."""
+    errors = out.get("errors") or {}
+    if not out["results"] and errors and all(name in errors for name in out.get("sources_used", [])):
+        first = next(iter(errors.values()))
+        raise ToolFailure(first if len(errors) == 1 else f"all {len(errors)} search sources failed", errors=errors)
+    return out
 
 
 # =============================================================================== research
@@ -46,16 +70,16 @@ def web_search(query: str, sources: list[str] | None = None, limit: int = 8) -> 
         sources: Source names or groups. Default ['web', 'news'].
         limit: Max results per source (1-20).
     """
-    return _search(query, sources, max(1, min(limit, 20)))
+    return _searched(_search(query, sources, max(1, min(limit, 20))))
 
 
 @tool("research")
 def fetch_page(url: str, max_chars: int = 6000, format: Literal["markdown", "text"] = "markdown",
                include_links: bool = False) -> dict:
-    """Fetch a web page (robots.txt respected, cached 24h) and return clean readable content plus metadata.
+    """Fetch a web page or PDF (robots.txt respected, cached 24h) and return clean readable content plus metadata.
 
     Args:
-        url: Page URL.
+        url: Page or PDF URL.
         max_chars: Truncate content to this many characters to save context.
         format: 'markdown' keeps headings/lists; 'text' is plain.
         include_links: Also return up to 40 links found on the page.
@@ -63,16 +87,23 @@ def fetch_page(url: str, max_chars: int = 6000, format: Literal["markdown", "tex
     resp = fetcher().get(url)
     if not resp.ok:
         return {"url": url, "ok": False, "error": resp.error}
-    page = parse_html(resp.text, resp.url)
+    page, reason = page_from_response(resp)
+    if page is None:
+        return {"url": resp.url, "ok": False, "error": reason}
     out = {
         "url": resp.url,
         "ok": True,
         "title": page.title,
         "description": page.description,
+        "published": page.published or None,
         "word_count": page.word_count,
         "credibility": dict(zip(("score", "tier"), score_source(resp.url))),
         "content": truncate(page.markdown if format == "markdown" else page.text, max_chars),
     }
+    if resp.meta:  # PDF
+        out["pdf_pages"], out["pdf_pages_read"] = resp.meta.get("pages"), resp.meta.get("pages_read")
+    elif page.word_count < 40:
+        out["note"] = "very little text: the page may be rendered by JavaScript or sit behind a login"
     if include_links:
         out["links"] = [{"url": u, "text": t} for u, t in page.links[:40]]
     return out
@@ -82,7 +113,7 @@ def fetch_page(url: str, max_chars: int = 6000, format: Literal["markdown", "tex
 def research_gather(question: str, urls: list[str] | None = None, sources: list[str] | None = None,
                     max_sources: int = 8, quotes_per_source: int = 3, ledger_id: str | None = None,
                     focus_terms: list[str] | None = None) -> dict:
-    """Build a citation-ready evidence ledger: fetch sources, extract the most relevant VERBATIM sentences.
+    """Build a citation-ready evidence ledger: fetch sources (web pages or PDFs), extract the most relevant VERBATIM sentences.
 
     Every quote is copied exactly from a fetched page and tagged with a source id + credibility tier, so
     anything you write on top of it can be cited as [source_id] and audited. Call repeatedly with the
@@ -96,7 +127,8 @@ def research_gather(question: str, urls: list[str] | None = None, sources: list[
         max_sources: Max pages to fetch.
         quotes_per_source: Max quotes kept per page.
         ledger_id: Existing ledger to extend.
-        focus_terms: Extra terms to weight (entities, metrics, synonyms).
+        focus_terms: Extra terms to weight (entities, metrics, synonyms). Use them when a page comes back
+            under no_quotes.
     """
     return _research.gather(question, urls, sources, max(1, min(max_sources, 20)),
                             max(1, min(quotes_per_source, 8)), ledger_id, focus_terms)
@@ -182,7 +214,10 @@ def discover_companies(query: str, sources: list[str] | None = None, limit: int 
         exclude_domains: Domains to skip (existing customers, competitors).
         expand_lists: Read up to 3 list articles from the results and extract the companies they link to.
     """
-    return _leads.discover_companies(query, sources, max(1, min(limit, 50)), exclude_domains, expand_lists)
+    out = _leads.discover_companies(query, sources, max(1, min(limit, 50)), exclude_domains, expand_lists)
+    if not out["candidates"] and not out["lists_found"] and out["search_errors"]:
+        raise ToolFailure("no candidates found, and some search sources failed", search_errors=out["search_errors"])
+    return out
 
 
 @tool("leads")
@@ -242,9 +277,7 @@ def score_company(domain: str, icp: ICP) -> dict:
         icp: Ideal customer profile (keywords, tech_any, tech_none, countries, employee range,
             require_pages, hiring_departments, gtm_motion, weights).
     """
-    acc = _ws().get_account(root_domain(domain))
-    profile = acc["data"] if acc else _leads.enrich_company(domain)
-    return _leads.score_company(profile, icp)
+    return _leads.score_company(_profile(domain), icp)
 
 
 @tool("leads", network=False)
@@ -257,14 +290,19 @@ def score_accounts(icp: ICP, domains: list[str] | None = None) -> dict:
     """
     ws = _ws()
     targets = [root_domain(d) for d in domains] if domains else [a["domain"] for a in ws.list_accounts(10_000)]
-    scored = []
-    for d in targets:
+    scored, not_enriched = [], []
+    for d in dict.fromkeys(targets):
         acc = ws.get_account(d)
-        if acc:
-            r = _leads.score_company(acc["data"], icp)
-            scored.append({k: r[k] for k in ("domain", "name", "score", "tier", "reasons", "disqualified")})
+        if not acc:
+            not_enriched.append(d)
+            continue
+        r = _leads.score_company(acc["data"], icp)
+        scored.append({k: r[k] for k in ("domain", "name", "score", "tier", "reasons", "disqualified", "missing_data")})
     scored.sort(key=lambda r: r["score"], reverse=True)
-    return {"count": len(scored), "accounts": scored}
+    out = {"count": len(scored), "accounts": scored}
+    if not_enriched:
+        out["not_enriched"] = not_enriched  # call enrich_company (or score_company) for these first
+    return out
 
 
 @tool("leads", network=False)
@@ -276,7 +314,8 @@ def list_accounts(min_score: float = 0, limit: int = 50) -> dict:
         limit: Max rows.
     """
     rows = [a for a in _ws().list_accounts(limit=10_000) if (a.get("score") or 0) >= min_score]
-    return {"count": len(rows), "accounts": rows[:limit]}
+    rows = [{**a, "updated_at": _iso(a["updated_at"])} for a in rows[:max(1, limit)]]
+    return {"count": len(rows), "accounts": rows}
 
 
 @tool("leads", network=False)
@@ -313,7 +352,7 @@ def company_news(company: str, limit: int = 8, max_age_days: int = 365) -> dict:
         limit: Max results per source.
         max_age_days: Drop items older than this many days (0 = keep everything).
     """
-    out = _search(f'"{company}"', ["news", "hackernews_recent"], max(1, min(limit, 20)))
+    out = _searched(_search(f'"{company}"', ["news", "hackernews_recent"], max(1, min(limit, 20))))
     return _recent_first(out, max_age_days)
 
 
@@ -354,11 +393,17 @@ def outreach_hooks(domain: str, include_news: bool = True) -> dict:
         domain: Company domain.
         include_news: Also look up recent news headlines.
     """
-    acc = _ws().get_account(root_domain(domain))
-    profile = acc["data"] if acc else _leads.enrich_company(domain)
-    news = _recent_first(_search(f'"{profile.get("name") or domain}"', ["news"], 5), 365)["results"] \
-        if include_news else None
-    return {"domain": profile.get("domain"), "hooks": _outreach.personalization_hooks(profile, news)}
+    profile = _profile(domain)
+    out: dict = {"domain": profile.get("domain")}
+    news = None
+    if include_news:
+        name = _outreach.display_name(profile.get("name") or "") or profile["domain"]
+        found = _recent_first(_search(f'"{name}"', ["news"], 5), 365)
+        news = found["results"]
+        if found["errors"]:
+            out["news_errors"] = found["errors"]  # no news hooks because the lookup failed, not because it is quiet
+    out["hooks"] = _outreach.personalization_hooks(profile, news)
+    return out
 
 
 @tool("sales")
@@ -375,20 +420,18 @@ def outreach_sequence(domain: str, offer: Offer, sequence: Literal["cold_4_step"
         segment: How you describe their segment, e.g. 'fintech'.
         pain: The pain your product solves, in their words.
     """
-    acc = _ws().get_account(root_domain(domain))
-    profile = acc["data"] if acc else _leads.enrich_company(domain)
-    return _outreach.build_sequence(profile, offer, sequence, first_name, segment, pain)
+    return _outreach.build_sequence(_profile(domain), offer, sequence, first_name, segment, pain)
 
 
 @tool("sales", network=False)
-def lint_email(subject: str, body: str, kind: Literal["cold", "nurture"] = "cold") -> dict:
+def lint_email(subject: str, body: str, kind: Literal["cold", "followup", "nurture"] = "cold") -> dict:
     """Score an email draft for deliverability and reply-rate basics: length, spam triggers, links, unfilled
     merge fields, you-vs-we focus, CTA, caps; plus compliance reminders.
 
     Args:
         subject: Subject line.
         body: Email body.
-        kind: 'cold' or 'nurture'.
+        kind: 'cold' (first touch), 'followup' (shorter is fine) or 'nurture' (no length check).
     """
     return _outreach.lint_email(subject, body, kind)
 
@@ -461,7 +504,8 @@ def list_artifacts(limit: int = 50) -> dict:
     Args:
         limit: Max rows.
     """
-    return {"artifacts": _ws().list_artifacts()[:limit]}
+    rows = _ws().list_artifacts()[:max(1, limit)]
+    return {"artifacts": [{**a, "created_at": _iso(a["created_at"])} for a in rows]}
 
 
 @tool("workspace", network=False)
@@ -469,10 +513,15 @@ def atlas_status() -> dict:
     """What's configured: web search provider, optional keys, workspace location, and tips. Call this first."""
     s = get_settings()
     web = configured_web_provider(s)
+    ledgers = s.workspace / "ledgers"
     return {
+        "version": __version__,
         "workspace": str(s.workspace.resolve()),
+        "saved": {"accounts": len(_ws().list_accounts(100_000)),
+                  "ledgers": len(list(ledgers.glob("*.json"))) if ledgers.is_dir() else 0},
         "web_search_provider": web,
-        "keyless_sources": ["news", "gdelt", "hackernews", "github", "openalex", "arxiv", "crossref", "wikipedia"],
+        "keyless_sources": ["news", "gdelt", "hackernews", "hackernews_recent", "github", "openalex", "arxiv",
+                            "crossref", "wikipedia"],
         "sec_enabled": bool(s.sec_contact),
         "hubspot_enabled": bool(s.hubspot_token),
         "respect_robots": s.respect_robots,

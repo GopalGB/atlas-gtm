@@ -32,7 +32,8 @@ autopilot agent.
   bounded sizes (`limit` and `max_chars`), and the HTTP cache makes repeated calls free. That saves
   the calling agent's context too.
 - **Citation discipline modeled on legal-research tools.** `research_gather` keeps only
-  *verbatim* sentences from sources it actually fetched. Each source gets a credibility tier. Atlas
+  *verbatim* sentences from sources it actually fetched, web pages and PDFs alike. Each source gets
+  a credibility tier and, where the page states one, its publication date. Atlas
   flags corroboration between sources and numeric conflicts between them. `research_check_citations`
   audits any draft sentence by sentence (unknown `[n]`, unsupported claims, uncited figures), and
   `research_build_report` adds a bibliography and an audit footer.
@@ -40,8 +41,14 @@ autopilot agent.
   stack, pricing model, GTM motion, key pages and location hints. It reads open roles by department
   from public Greenhouse, Lever, Ashby and Workable boards, and turns them into signals like
   *"scaling its sales team (39 open roles)"* or *"expanding risk and compliance (4 open roles)"*.
-- **Transparent scoring.** ICP scores come with reasons and list the data that was missing. Unknown data scores neutral (half credit) and
-  is listed as missing, so a verified match always outranks an unknown. Disqualifiers are explicit.
+- **Transparent scoring.** ICP scores come with reasons and list the data that was missing. Unknown
+  data scores neutral (half credit) and is listed as missing, so a verified match always outranks an
+  unknown. A company with no public job board is "hiring unknown", not "not hiring", and a company
+  whose site could not be read is an error, not a score of zero. Disqualifiers are explicit.
+- **One result shape.** Every call returns `{"ok": true, "result": ...}` or
+  `{"ok": false, "error": "..."}`. A page that would not load, a site that blocks crawlers or a
+  search with every source down is `ok: false` with the reason, the CLI exits 1, and the MCP result
+  is flagged as an error.
 - **Safe by design.** Atlas respects robots.txt, rate-limits each host, collects only role-based
   emails (no personal contact scraping), and produces outreach as drafts only. The one tool that
   writes to an external system (HubSpot) is flagged, and autopilot withholds it unless you opt in.
@@ -54,7 +61,8 @@ pip install -e .            # tools + MCP server + CLI (zero tokens)
 pip install -e ".[llm]"     # + optional Claude layer
 ```
 
-Not on PyPI yet. Python 3.10+.
+Not on PyPI yet. Python 3.10+. If `atlas` is not on your PATH (a virtualenv that is not active, for
+example), `python -m atlas_gtm` is the same command.
 
 ## Connect it to your agent
 
@@ -65,13 +73,16 @@ claude mcp add atlas-gtm -- atlas mcp
 ```
 
 Once `atlas` is installed and on your PATH, opening this repo in Claude Code also works: the
-included `.mcp.json` registers the server.
+included `.mcp.json` registers the server. In a Claude Code cloud session the repo is cloned fresh,
+so add `cd atlas-gtm && pip install -e .` to the environment's setup script; without it the
+server fails to start with "Executable not found in $PATH: atlas".
 
 **Claude Desktop / Cursor / Windsurf / any MCP client.** Run `atlas mcp-config` for a ready-made
-snippet:
+snippet. It points at the Python interpreter Atlas is installed in, because desktop apps do not see
+your shell's PATH or virtualenv:
 
 ```json
-{ "mcpServers": { "atlas-gtm": { "command": "atlas", "args": ["mcp"] } } }
+{ "mcpServers": { "atlas-gtm": { "command": "/path/to/python", "args": ["-m", "atlas_gtm", "mcp"] } } }
 ```
 
 **Any other framework (OpenAI-style, LangGraph, CrewAI, your own loop)**
@@ -83,6 +94,7 @@ atlas tools schema --format openai > atlas_tools.json      # or --format anthrop
 ```python
 from atlas_gtm import registry
 registry.call("enrich_company", {"domain": "acme.com"})   # -> {"ok": true, "result": {...}}
+registry.call("enrich_company", {"domain": "gone.example"})  # -> {"ok": false, "error": "could not read ..."}
 ```
 
 **Shell-capable agents** can call the CLI directly. It prints compact JSON when piped:
@@ -124,9 +136,12 @@ It listens on localhost only. Edit the port line in `docker-compose.yml` to shar
 
 ```bash
 atlas research "How large is the fraud detection market and how fast is it growing?" \
-  -u https://example.com/market-report -u https://example.com/news-article
-# -> ledger_id, sources [id, url, credibility tier], verbatim quotes E1..En, possible_conflicts
+  -u https://example.com/market-report -u https://example.com/annual-report.pdf
+# -> ledger_id, sources [id, url, credibility tier, date], verbatim quotes E1..En, possible_conflicts,
+#    failed (could not fetch) and no_quotes (fetched, but nothing on the question)
 ```
+
+Only pages that yielded a quote become citable sources. PDFs are read up to 60 pages and 25 MB.
 
 Your agent then writes the answer and cites `[source_id]`. `atlas report "Fraud market" draft.md
 <ledger_id>` audits the draft and saves it with a bibliography. Through MCP, the agent runs the
@@ -158,8 +173,12 @@ atlas sequence acmepay.io --offer examples/offer.yaml --first-name Priya --segme
 
 `atlas news` lists the newest items first and drops anything older than a year
 (`--max-age-days`). Hooks come from evidence (hiring, tech stack, pricing model, recent news),
-and each one carries its source. Every email is linted for length, spam triggers, links, unfilled merge fields, you-vs-we
-balance and CTA, with compliance reminders.
+and each one carries its source. A job board found by guessing its name from the domain is marked
+as unverified in the hook's evidence. When an account has no evidence-backed hook, the draft keeps
+`{{hook}}` for you to write and says so under `warnings`. Write `value_prop` as a verb phrase
+("cut chargebacks 30%"): the templates put it after "to" and "helps". Every email is linted for
+length, spam triggers, links, unfilled merge fields, you-vs-we balance and CTA, with compliance
+reminders.
 
 ### Marketing
 
@@ -214,10 +233,11 @@ Copy `.env.example` to `.env`. All settings are optional.
 atlas_gtm/
   tools.py          agent-facing tool catalog (the 28 tools)
   registry.py       one registry -> MCP server, CLI, JSON schemas; errors returned as data
-  mcp_server.py     MCP stdio server (mcp SDK 1.x and 2.x)
+  mcp_server.py     MCP stdio server (mcp SDK 1.20+ and 2.x)
   cli.py            `atlas` command
   http.py           polite fetcher: robots.txt, per-host rate limit, size cap, disk cache
-  extract.py        HTML -> text/markdown, metadata, links, contacts, JSON-LD
+  pdf.py            PDF -> text
+  extract.py        HTML -> text/markdown, metadata, dates, links, contacts, JSON-LD
   search/           keyless + configured search providers
   rank.py           BM25, passage re-ranking, sentence splitting
   research.py       evidence ledger, claim verification, citation audit, report builder
@@ -235,7 +255,8 @@ atlas_gtm/
 
 ```bash
 pip install -e ".[dev]"
-pytest          # fully offline: fixtures, a real MCP stdio round-trip, and a scripted fake Claude client
+pytest          # fully offline: fixtures, whole pipelines end to end, a real MCP stdio round-trip,
+                # and the Claude layer driven through the real SDK against a mock server
 ruff check .
 ```
 

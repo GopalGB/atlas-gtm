@@ -22,6 +22,7 @@ from urllib.robotparser import RobotFileParser
 import httpx
 
 from .config import Settings, get_settings
+from .pdf import MAX_PDF_BYTES, PdfError, extract_pdf
 
 
 @dataclass
@@ -35,6 +36,7 @@ class Response:
     error: str | None = None
     from_cache: bool = False
     truncated: bool = False
+    meta: dict | None = None  # for PDFs: title, pages, pages_read (text holds the extracted text)
 
     def json(self) -> Any:
         return json.loads(self.text)
@@ -65,7 +67,7 @@ class Fetcher:
         try:
             if time.time() - path.stat().st_mtime > self.settings.cache_ttl_s:
                 return None
-            data = json.loads(path.read_text())
+            data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
         data["from_cache"] = True
@@ -76,7 +78,7 @@ class Fetcher:
             return
         try:
             self._cache_dir.mkdir(parents=True, exist_ok=True)
-            self._cache_path(key).write_text(json.dumps(asdict(resp)))
+            self._cache_path(key).write_text(json.dumps(asdict(resp)), encoding="utf-8")
         except OSError:
             pass
 
@@ -117,7 +119,7 @@ class Fetcher:
                 self._robots[base] = parser
         if parser is None:
             return True
-        return parser.can_fetch(self.settings.user_agent, url)
+        return parser.can_fetch(ROBOTS_AGENT, url)
 
     # ------------------------------------------------------------------ requests
     def get(
@@ -176,6 +178,9 @@ class Fetcher:
         wait: float | None = None
         try:
             with self._client.stream(method, url, params=params, headers=headers, json=json_body) as r:
+                ctype = r.headers.get("content-type", "")
+                if "pdf" in ctype.lower():
+                    limit = max(limit, MAX_PDF_BYTES)  # reports and filings run larger than web pages
                 chunks: list[bytes] = []
                 size = 0
                 truncated = False
@@ -186,6 +191,8 @@ class Fetcher:
                         truncated = True
                         break
                 raw = b"".join(chunks)
+                if 200 <= r.status_code < 300 and (raw[:5] == b"%PDF-" or "application/pdf" in ctype.lower()):
+                    return self._pdf_response(str(r.url), r.status_code, raw, truncated), None
                 encoding = r.encoding or "utf-8"
                 resp = Response(
                     url=str(r.url),
@@ -205,6 +212,21 @@ class Fetcher:
             return Response(url=url, status=0, ok=False, error=f"{type(e).__name__}: {e}"), None
         return resp, wait
 
+    @staticmethod
+    def _pdf_response(url: str, status: int, raw: bytes, truncated: bool) -> Response:
+        if truncated:
+            return Response(url=url, status=status, ok=False, content_type="application/pdf",
+                            error=f"PDF is larger than {MAX_PDF_BYTES // 1_000_000} MB")
+        try:
+            doc = extract_pdf(raw)
+        except PdfError as e:
+            return Response(url=url, status=status, ok=False, content_type="application/pdf", error=str(e))
+        return Response(url=url, status=status, ok=True, text=doc.pop("text"), content_type="application/pdf",
+                        headers={}, meta=doc)
+
+
+# The name robots.txt rules are matched against (the parser only compares the product token).
+ROBOTS_AGENT = "AtlasGTM"
 
 # Hosts that publish a stricter request rate than our default politeness delay.
 HOST_MIN_DELAY_S = {"api.gdeltproject.org": 5.5}

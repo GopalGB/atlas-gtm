@@ -48,6 +48,7 @@ class Page:
     socials: dict[str, str] = field(default_factory=dict)
     json_ld: list[dict] = field(default_factory=list)
     og: dict[str, str] = field(default_factory=dict)
+    published: str = ""  # publication date as YYYY-MM-DD when the page states one
     images_total: int = 0
     images_missing_alt: int = 0
     raw_html: str = ""
@@ -63,6 +64,20 @@ class Page:
 
 def _host(url: str) -> str:
     return urlsplit(url).netloc.lower().removeprefix("www.")
+
+
+# <meta> names that carry the publication date, most trustworthy first in the page's own order.
+_DATE_META = {"article:published_time", "og:published_time", "datepublished", "date", "pubdate", "publishdate",
+              "publish-date", "dc.date", "dc.date.issued", "dcterms.created", "citation_publication_date",
+              "citation_online_date", "parsely-pub-date", "sailthru.date"}
+
+
+def _date(value) -> str:
+    """'2026-03-04T10:00:00Z', '2026/03/04' or '2026-03' -> '2026-03-04' / '2026-03'; anything else -> ''."""
+    m = re.match(r"\s*((?:19|20)\d\d)[-/](\d{1,2})(?:[-/](\d{1,2}))?", str(value or ""))
+    if not m or not 1 <= int(m.group(2)) <= 12:
+        return ""
+    return f"{m.group(1)}-{int(m.group(2)):02d}" + (f"-{int(m.group(3)):02d}" if m.group(3) else "")
 
 
 def _clean(text: str) -> str:
@@ -90,6 +105,8 @@ def parse_html(html: str, url: str, keep_raw: bool = False) -> Page:
             page.generator = content
         elif name.startswith("og:") or name.startswith("twitter:"):
             page.og[name] = content
+        elif name in _DATE_META and not page.published:
+            page.published = _date(content)
     page.site_name = page.og.get("og:site_name", "")
     if not page.description:
         page.description = page.og.get("og:description", "")
@@ -103,6 +120,8 @@ def parse_html(html: str, url: str, keep_raw: bool = False) -> Page:
             continue
         items = data if isinstance(data, list) else data.get("@graph", [data]) if isinstance(data, dict) else []
         page.json_ld.extend(i for i in items if isinstance(i, dict))
+    if not page.published:
+        page.published = next((d for i in page.json_ld if (d := _date(i.get("datePublished")))), "")
 
     # ---- links, contacts, socials
     seen_links: set[str] = set()
@@ -179,6 +198,29 @@ def parse_html(html: str, url: str, keep_raw: bool = False) -> Page:
         if not email.endswith(_BAD_EMAIL_SUFFIX) and email not in page.emails:
             page.emails.append(email)
     return page
+
+
+_BINARY_TYPES = ("image/", "audio/", "video/", "font/", "application/zip", "application/gzip", "application/octet-stream")
+
+
+def page_from_response(resp) -> tuple[Page | None, str | None]:
+    """Turn a fetched response into a readable Page: HTML is parsed, PDFs (already extracted by the
+    fetcher) and plain text or JSON are kept as text. Returns (None, reason) when there is nothing to read."""
+    ctype = (resp.content_type or "").split(";")[0].strip().lower()
+    text = resp.text or ""
+    if ctype == "application/pdf":
+        title = (resp.meta or {}).get("title") or ""
+        return Page(url=resp.url, title=title, text=text, markdown=text.replace("\n", "\n\n"),
+                    word_count=len(text.split())), None
+    head = text.lstrip()[:300].lower()
+    if "html" in ctype or "xml" in ctype or head.startswith(("<!doctype", "<html", "<?xml")) or "<body" in head:
+        return parse_html(text, resp.url), None
+    if ctype.startswith(_BINARY_TYPES) or text.count("\ufffd") > max(3, len(text) // 50):
+        return None, f"not a readable page (content-type {ctype or 'unknown'})"
+    text = text.strip()
+    if not text:
+        return None, "the response was empty"
+    return Page(url=resp.url, text=text, markdown=text, word_count=len(text.split())), None
 
 
 def organization_facts(page: Page) -> dict:
