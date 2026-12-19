@@ -115,3 +115,11 @@ def test_diff_ignores_unknowns_instead_of_reporting_them_as_changes():
     assert leads.diff_profiles(old, new) == []  # a pricing page read for the first time is not a price change
     found = leads.diff_profiles(old, {**new, "hiring": {"ats": "lever", "open_roles": 4}})
     assert [c["change"] for c in found] == ["job board found (lever): 4 open roles"]
+
+
+def test_department_counts_from_a_partly_read_board_are_not_compared():
+    def hiring(total, sales):  # only 100 of the board's roles were read
+        return {"ats": "smartrecruiters", "open_roles": total, "by_department": {"sales": sales, "engineering": 100 - sales}}
+
+    found = leads.diff_profiles({"hiring": hiring(400, 30)}, {"hiring": hiring(430, 55)})
+    assert [c["change"] for c in found] == ["open roles 400 -> 430"]

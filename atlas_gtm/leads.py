@@ -516,11 +516,14 @@ def diff_profiles(old: dict, new: dict) -> list[dict]:
         if was != now:
             add("hiring", f"open roles {was} -> {now}", **{"from": was, "to": now})
         ob, nb = oh.get("by_department") or {}, nh.get("by_department") or {}
-        for dept in sorted(set(ob) | set(nb)):
+        # On a board too large to read in full, department counts come from the first pages. Which
+        # roles those are shifts from day to day, so a difference there says nothing.
+        whole = sum(ob.values()) >= was and sum(nb.values()) >= now
+        for dept in sorted(set(ob) | set(nb)) if whole else []:
             if dept != "other" and abs(nb.get(dept, 0) - ob.get(dept, 0)) >= 2:
                 add("hiring", f"{dept} roles {ob.get(dept, 0)} -> {nb.get(dept, 0)}", department=dept,
                     **{"from": ob.get(dept, 0), "to": nb.get(dept, 0)})
-        for sig in nh.get("signals") or []:
+        for sig in (nh.get("signals") or []) if whole else []:
             if sig.split(" (")[0] not in {s.split(" (")[0] for s in oh.get("signals") or []}:
                 add("hiring", f"new signal: {sig}", signal=sig)
 
