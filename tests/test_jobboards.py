@@ -26,6 +26,10 @@ def test_boards_are_found_in_site_html_and_vendor_pages_are_not_tenants():
         ("greenhouse", "acmepay"), ("smartrecruiters", "AcmePay"), ("recruitee", "acmepay"),
         ("personio", "acme-pay.de"), ("bamboohr", "acmepay"), ("workday", "acme.wd5/External_Careers")]
     assert jobboards.find_boards("<p>We use Workday and Greenhouse internally.</p>") == []
+    # "Careers" is the most common Workday site name; it is a tenant's site, unlike careers.recruitee.com
+    assert jobboards.find_boards('<a href="https://bigco.wd5.myworkdayjobs.com/en-US/Careers">Jobs</a>'
+                                 '<a href="https://careers.recruitee.com/">Work at Recruitee</a>') == [
+        ("workday", "bigco.wd5/Careers")]
 
 
 def test_smartrecruiters_reads_total_and_company(isolated):

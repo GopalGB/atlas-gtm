@@ -38,9 +38,9 @@ _PATTERNS = {
     "bamboohr": re.compile(r"(?<![\w.-])([a-z0-9][a-z0-9-]*)\.bamboohr\.com/(?:careers|jobs|hiring)", re.I),
     "workday": re.compile(r"(?<![\w.-])([a-z0-9][a-z0-9_-]*)\.(wd\d+)\.myworkdayjobs\.com/(?:[a-z]{2}-[A-Z]{2}/)?([A-Za-z0-9_-]+)"),
 }
-# Subdomains and paths that belong to the vendor, not to a customer.
+# Subdomains that belong to the vendor, not to a customer (docs.recruitee.com, www.bamboohr.com ...).
 _NOT_A_TENANT = {"www", "app", "api", "docs", "help", "support", "blog", "auth", "cdn", "careers", "static",
-                 "embed", "wday", "oneclick-ui"}
+                 "embed", "oneclick-ui"}
 GUESSABLE = ("greenhouse", "lever", "ashby")  # boards worth trying with the domain name as the token
 
 
@@ -52,13 +52,13 @@ def find_boards(html: str) -> list[tuple[str, str]]:
             if ats == "workday":
                 tenant, pod, site = match
                 token = f"{tenant}.{pod}/{site}"
-                if site.lower() in _NOT_A_TENANT:
+                if site == "wday":  # the feed's own path (/wday/cxs/...), not a careers site
                     continue
             elif ats == "personio":
                 token = f"{match[0]}.{match[1]}".lower()
             else:
                 token = match
-            if token.split(".")[0].lower() in _NOT_A_TENANT or (ats, token) in found:
+            if (ats != "workday" and token.split(".")[0].lower() in _NOT_A_TENANT) or (ats, token) in found:
                 continue
             found.append((ats, token))
     return found

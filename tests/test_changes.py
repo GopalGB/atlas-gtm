@@ -80,6 +80,16 @@ def test_changes_are_reported_recorded_and_become_outreach_triggers(isolated):
     assert len((get_settings().workspace / "changes" / "acmepay.io.jsonl").read_text().splitlines()) == 1
 
 
+def test_several_pricing_changes_make_one_hook():
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    profile = {"name": "BigCo", "domain": "bigco.com", "last_changes": {"since": now, "at": now, "changes": [
+        {"kind": "pricing", "change": "added a free trial", "flag": "free_trial"},
+        {"kind": "pricing", "change": "price points changed", "added": ["$129/mo"], "removed": ["$99/mo"]}]}}
+    hooks = outreach.personalization_hooks(profile)
+    assert [h["hook"] for h in hooks] == [
+        "Noticed BigCo changed its pricing in the last day (added a free trial; price points changed)."]
+
+
 def test_old_changes_stop_being_triggers(isolated):
     stale = (datetime.now(timezone.utc) - timedelta(days=90)).strftime("%Y-%m-%dT%H:%M:%SZ")
     profile = {"name": "Acme Pay", "domain": "acmepay.io", "last_changes": {"since": "2026-01-01T00:00:00Z", "at": stale, "changes": [

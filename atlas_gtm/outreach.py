@@ -128,6 +128,7 @@ def _change_hooks(name: str, record: dict) -> list[dict]:
     when = _when(record.get("since", ""), record["at"])
     evidence = f"Atlas snapshots {record.get('since', '')[:10]} vs {record['at'][:10]}"
     hooks = []
+    pricing = [c["change"] for c in record.get("changes") or [] if c["kind"] == "pricing"]
     for c in record.get("changes") or []:
         if c["kind"] == "hiring" and c.get("department") and c.get("to", 0) > c.get("from", 0):
             hooks.append({"hook": f"Noticed {name}'s open {c['department']} roles went from {c['from']} to {c['to']} {when}.",
@@ -135,9 +136,9 @@ def _change_hooks(name: str, record: dict) -> list[dict]:
         elif c["kind"] == "tech" and c["change"].startswith("started") and c.get("category") in _HOOK_TECH:
             hooks.append({"hook": f"Saw {name} added {c['tech']} to the site {when}.",
                           "hook_short": f"{name} + {c['tech']}", "evidence": evidence, "type": "change"})
-        elif c["kind"] == "pricing":
-            hooks.append({"hook": f"Noticed {name} changed its pricing {when} ({c['change']}).",
-                          "hook_short": f"{name}'s pricing change", "evidence": evidence, "type": "change"})
+    if pricing:  # one hook for the pricing page, however many things moved on it
+        hooks.append({"hook": f"Noticed {name} changed its pricing {when} ({'; '.join(pricing)}).",
+                      "hook_short": f"{name}'s pricing change", "evidence": evidence, "type": "change"})
     return hooks[:2]
 
 
