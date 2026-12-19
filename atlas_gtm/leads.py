@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
-from . import firmographics, jobboards
+from . import firmographics, jobboards, render
 from .config import get_settings
 from .extract import Page, organization_facts, parse_html, truncate
 from .http import fetcher
@@ -415,11 +415,10 @@ def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True,
     domain = root_domain(domain)
     if not domain:
         return {"domain": domain, "ok": False, "error": "not a domain or URL"}
-    f = fetcher()
-    home = f.get(f"https://{domain}", refresh=refresh)
+    home = render.get(f"https://{domain}", refresh=refresh)
     if not home.ok and "." in domain and not domain.replace(".", "").isdigit():
         first = home
-        home = f.get(f"https://www.{domain}", refresh=refresh)
+        home = render.get(f"https://www.{domain}", refresh=refresh)
         if not home.ok:
             home = first  # the bare domain's error is the one worth reporting
     if not home.ok:
@@ -432,7 +431,7 @@ def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True,
     texts = {"home": page.text}
     priority = [k for k in ("about", "pricing", "careers", "customers") if k in pages][:max_pages]
     with ThreadPoolExecutor(max_workers=4) as pool:
-        for kind, resp in zip(priority, pool.map(lambda k: f.get(pages[k], refresh=refresh), priority)):
+        for kind, resp in zip(priority, pool.map(lambda k: render.get(pages[k], refresh=refresh), priority)):
             if resp.ok:
                 sub = parse_html(resp.text, resp.url)
                 texts[kind] = sub.text
@@ -456,6 +455,7 @@ def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True,
         "domain": domain,
         "enriched_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "url": home.url,
+        **({"rendered": True} if (home.meta or {}).get("rendered") else {}),
         "name": company_name(page, domain),
         "title": page.title,
         "description": page.description or (facts.get("description") or ""),

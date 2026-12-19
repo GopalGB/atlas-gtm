@@ -189,6 +189,22 @@ atlas call content_gap --args '{"target_url":"https://you.com/p","competitor_url
 atlas watch https://competitor.com/pricing     # run on a schedule; reports added/removed lines
 ```
 
+## Optional: pages that need a browser
+
+Many company sites send an empty HTML shell and build the page with JavaScript. A plain fetch reads
+nothing from them, and `fetch_page` says so in a `note`. To read them:
+
+```bash
+pip install -e ".[browser]" && playwright install chromium
+export ATLAS_RENDER=js         # render pages that came back without readable text
+export ATLAS_RENDER=blocked    # also retry pages that answered 401/403 to the plain fetch
+```
+
+`fetch_page`, `research_gather` and `enrich_company` then fall back to headless Chromium for those
+pages only, and mark the result `rendered`. The browser does not disguise itself: default headless
+user agent, no stealth patches, robots.txt and the per-host delay still apply. A site that blocks
+headless browsers stays blocked and is reported as such.
+
 ## Optional: the Claude layer (spends tokens)
 
 ```bash
@@ -226,6 +242,7 @@ Copy `.env.example` to `.env`. All settings are optional.
 | `ATLAS_SEC_CONTACT` | Enables SEC EDGAR search (e.g. `YourCo ops@yourco.com`) |
 | `HUBSPOT_ACCESS_TOKEN` | Enables `crm_push_hubspot`. Private app token with `crm.objects.companies.read` and `.write`: updates the company with the same domain (filling empty fields only), else creates one. Add `crm.schemas.companies.read` and `.write` and the push also keeps `atlas_score`, `atlas_tier`, `atlas_signals`, `atlas_open_roles` and `atlas_tech_stack` up to date |
 | `ATLAS_RESPECT_ROBOTS`, `ATLAS_PER_HOST_DELAY`, `ATLAS_CACHE_TTL` | Crawl politeness and caching |
+| `ATLAS_RENDER`, `ATLAS_BROWSER_PATH` | Read JavaScript-built pages with a headless browser (see below) |
 | `ANTHROPIC_API_KEY`, `ATLAS_MODEL`, `ATLAS_BUDGET_USD` | Optional Claude layer |
 
 ## Project layout
@@ -248,6 +265,7 @@ atlas_gtm/
   jobboards.py      readers for nine public job boards
   firmographics.py  headcount, HQ country and founding year from Wikidata
   hubspot.py        company upsert with atlas_* score fields
+  render.py         optional headless-browser fallback for JavaScript-built pages
   techstack.py      ~90 technology signatures
   outreach.py       hooks, sequences, email linter
   seo.py            SEO audit, content gap, SERP snapshot, page monitoring

@@ -72,6 +72,15 @@ class FakeFetcher:
     def allowed_by_robots(self, url: str) -> bool:
         return url.rstrip("/") not in self.robots_blocked
 
+    def _cache_get(self, key):  # the fake has no cache or rate limit
+        return None
+
+    def _cache_put(self, key, resp) -> None:
+        pass
+
+    def _throttle(self, host) -> None:
+        pass
+
     def get(self, url: str, *, params=None, headers=None, use_cache=True, check_robots=True, max_bytes=None,
             refresh=False) -> Response:
         if not url.startswith("http"):

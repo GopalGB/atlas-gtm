@@ -14,6 +14,7 @@ from . import __version__
 from . import hubspot as _hubspot
 from . import leads as _leads
 from . import outreach as _outreach
+from . import render as _render
 from . import research as _research
 from . import seo as _seo
 from .config import get_settings
@@ -85,7 +86,7 @@ def fetch_page(url: str, max_chars: int = 6000, format: Literal["markdown", "tex
         format: 'markdown' keeps headings/lists; 'text' is plain.
         include_links: Also return up to 40 links found on the page.
     """
-    resp = fetcher().get(url)
+    resp = _render.get(url)
     if not resp.ok:
         return {"url": url, "ok": False, "error": resp.error}
     page, reason = page_from_response(resp)
@@ -101,10 +102,14 @@ def fetch_page(url: str, max_chars: int = 6000, format: Literal["markdown", "tex
         "credibility": dict(zip(("score", "tier"), score_source(resp.url))),
         "content": truncate(page.markdown if format == "markdown" else page.text, max_chars),
     }
-    if resp.meta:  # PDF
-        out["pdf_pages"], out["pdf_pages_read"] = resp.meta.get("pages"), resp.meta.get("pages_read")
+    meta = resp.meta or {}
+    if "pages" in meta:  # PDF
+        out["pdf_pages"], out["pdf_pages_read"] = meta.get("pages"), meta.get("pages_read")
+    elif meta.get("rendered"):
+        out["rendered"] = True  # read with the headless browser (ATLAS_RENDER)
     elif page.word_count < 40:
-        out["note"] = "very little text: the page may be rendered by JavaScript or sit behind a login"
+        out["note"] = ("very little text: the page may be rendered by JavaScript or sit behind a login"
+                       + ("" if _render.mode() != "off" else " (set ATLAS_RENDER=js to read such pages with a browser)"))
     if include_links:
         out["links"] = [{"url": u, "text": t} for u, t in page.links[:40]]
     return out
@@ -566,6 +571,8 @@ def atlas_status() -> dict:
         "sec_enabled": bool(s.sec_contact),
         "hubspot_enabled": bool(s.hubspot_token),
         "respect_robots": s.respect_robots,
+        "browser_rendering": _render.mode() if _render.mode() == "off" or _render.installed()
+        else f"{_render.mode()} (but Playwright is not installed)",
         "tips": [
             "Zero tokens are spent by these tools; your own model does the reasoning.",
             "No web provider? Use your own search tool and pass URLs to research_gather / fetch_page."

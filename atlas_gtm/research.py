@@ -23,10 +23,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import render
 from .citations import SourceRegistry, bibliography, validate_report_citations
 from .config import get_settings
 from .extract import page_from_response
-from .http import fetcher
 from .rank import coverage, jaccard, numbers_in, rank_passages, split_sentences, tokenize
 from .search import search
 from .store import slugify
@@ -80,7 +80,7 @@ class Ledger:
 
 
 def _fetch_page(url: str):
-    resp = fetcher().get(url)
+    resp = render.get(url)
     if not resp.ok:
         return url, None, resp.error
     page, reason = page_from_response(resp)

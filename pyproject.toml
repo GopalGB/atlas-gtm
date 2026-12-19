@@ -28,6 +28,7 @@ dependencies = [
 
 [project.optional-dependencies]
 llm = ["anthropic>=2.18"]
+browser = ["playwright>=1.40"]
 dev = ["pytest>=8.0", "ruff>=0.6", "anthropic>=2.18"]
 
 [project.scripts]
