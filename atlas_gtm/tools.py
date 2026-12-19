@@ -517,7 +517,8 @@ def atlas_status() -> dict:
     return {
         "version": __version__,
         "workspace": str(s.workspace.resolve()),
-        "saved": {"accounts": len(_ws().list_accounts(100_000)),
+        # counted without creating the workspace: status should not leave files behind
+        "saved": {"accounts": len(_ws().list_accounts(100_000)) if (s.workspace / "atlas.db").is_file() else 0,
                   "ledgers": len(list(ledgers.glob("*.json"))) if ledgers.is_dir() else 0},
         "web_search_provider": web,
         "keyless_sources": ["news", "gdelt", "hackernews", "hackernews_recent", "github", "openalex", "arxiv",
