@@ -229,27 +229,30 @@ def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True)
     Args:
         domain: Company domain or URL, e.g. 'acme.com'.
         max_pages: Extra pages to read (about, pricing, careers, customers).
-        include_hiring: Query public ATS boards (Greenhouse, Lever, Ashby, Workable) for open roles.
+        include_hiring: Read the company's public job board for open roles (nine ATS systems).
     """
     return _leads.enrich_company(domain, max(0, min(max_pages, 6)), include_hiring)
 
 
 @tool("leads")
 def hiring_signals(domain: str) -> dict:
-    """Open roles by department from public ATS job boards, plus derived buying signals
-    (e.g. 'scaling sales team', 'hiring RevOps').
+    """Open roles by department from the company's public job board (Greenhouse, Lever, Ashby, Workable,
+    SmartRecruiters, Recruitee, Personio, BambooHR, Workday), plus derived buying signals
+    (e.g. 'scaling sales team', 'hiring RevOps'). `ats: null` means no board was found: hiring is unknown.
 
     Args:
         domain: Company domain.
     """
     f = fetcher()
     home = f.get(f"https://{root_domain(domain)}")
-    html = home.text if home.ok else ""
+    html, company = (home.text, "") if home.ok else ("", "")
     if home.ok:  # ATS links usually live on the careers page
-        careers = _leads._find_pages(parse_html(home.text, home.url)).get("careers")
+        page = parse_html(home.text, home.url)
+        company = _leads.company_name(page, root_domain(domain))
+        careers = _leads._find_pages(page).get("careers")
         if careers and (resp := f.get(careers)).ok:
             html += "\n" + resp.text
-    return _leads.hiring_signals(domain, html_hint=html)
+    return _leads.hiring_signals(domain, html_hint=html, company=company)
 
 
 @tool("leads")

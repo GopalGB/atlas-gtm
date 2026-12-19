@@ -39,7 +39,8 @@ autopilot agent.
   `research_build_report` adds a bibliography and an audit footer.
 - **Real buying signals from first-party sources.** Atlas reads a company's own website for tech
   stack, pricing model, GTM motion, key pages and location hints. It reads open roles by department
-  from public Greenhouse, Lever, Ashby and Workable boards, and turns them into signals like
+  from the company's public job board (Greenhouse, Lever, Ashby, Workable, SmartRecruiters,
+  Recruitee, Personio, BambooHR, Workday) and turns them into signals like
   *"scaling its sales team (39 open roles)"* or *"expanding risk and compliance (4 open roles)"*.
 - **Transparent scoring.** ICP scores come with reasons and list the data that was missing. Unknown
   data scores neutral (half credit) and is listed as missing, so a verified match always outranks an
@@ -244,6 +245,7 @@ atlas_gtm/
   citations.py      source registry, URL normalization, citation validation
   credibility.py    source credibility tiers
   leads.py          discovery, enrichment, hiring signals, ICP scoring, export, HubSpot
+  jobboards.py      readers for nine public job boards
   techstack.py      ~90 technology signatures
   outreach.py       hooks, sequences, email linter
   seo.py            SEO audit, content gap, SERP snapshot, page monitoring

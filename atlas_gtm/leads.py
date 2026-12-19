@@ -17,9 +17,11 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
+from . import jobboards
 from .config import get_settings
 from .extract import Page, organization_facts, parse_html, truncate
 from .http import fetcher
+from .outreach import _LEGAL_SUFFIX
 from .search import search
 from .store import Workspace
 from .techstack import detect
@@ -274,12 +276,6 @@ def _pricing_signals(text: str) -> dict:
 
 
 # ---------------------------------------------------------------------- hiring signals
-_ATS_PATTERNS = {
-    "greenhouse": re.compile(r"(?:boards|job-boards)\.greenhouse\.io/(?:embed/job_board\?for=)?([A-Za-z0-9_-]+)"),
-    "lever": re.compile(r"jobs\.lever\.co/([A-Za-z0-9_.-]+)"),
-    "ashby": re.compile(r"jobs\.ashbyhq\.com/([A-Za-z0-9_.%-]+)"),
-    "workable": re.compile(r"apply\.workable\.com/([A-Za-z0-9_-]+)"),
-}
 _DEPARTMENTS = {  # checked in order: specific role families first
     "product": ("product manager", "product owner", "head of product", "product lead", "product management"),
     "people": ("recruit", "talent", "people", "hr ", "hrbp", "human resources", "hr business partner"),
@@ -319,63 +315,27 @@ def _department(title: str) -> str:
     return "other"
 
 
-_ATS_ENDPOINTS = {
-    "greenhouse": "https://boards-api.greenhouse.io/v1/boards/{token}/jobs",
-    "lever": "https://api.lever.co/v0/postings/{token}?mode=json",
-    "ashby": "https://api.ashbyhq.com/posting-api/job-board/{token}",
-    "workable": "https://apply.workable.com/api/v1/widget/accounts/{token}",
-}
+def _same_company(a: str, b: str) -> bool:
+    """'Acme Pay Inc.' and 'acme pay' are the same company; 'Apollo' and 'Apollo GraphQL' are not."""
+    def norm(name: str) -> str:
+        name = _LEGAL_SUFFIX.sub("", (name or "").strip().lower())
+        return re.sub(r"[^a-z0-9]", "", name)
+
+    return bool(norm(a)) and norm(a) == norm(b)
 
 
-def _ats_jobs(ats: str, token: str) -> tuple[list[dict] | None, str | None]:
-    """(open roles, error). Roles are None when there is no such board (a 404, no error) or when the
-    lookup itself failed (error says why). Both differ from a board that exists and lists nothing."""
-    r = fetcher().get(_ATS_ENDPOINTS[ats].format(token=token), check_robots=False, max_bytes=40_000_000)
-    if not r.ok:
-        return None, None if r.status in (400, 404, 410) else f"{ats}: {r.error}"
-    try:
-        return _parse_ats(ats, r.json()), None
-    except (ValueError, KeyError, TypeError, AttributeError):
-        return None, f"{ats}: unreadable response"
-
-
-def _parse_ats(ats: str, data) -> list[dict]:
-    jobs: list[dict] = []
-    if ats == "greenhouse":
-        for j in data.get("jobs", []):
-            jobs.append({"title": j.get("title", ""), "location": (j.get("location") or {}).get("name"),
-                         "url": j.get("absolute_url"), "updated": j.get("updated_at")})
-    elif ats == "lever":
-        for j in data:
-            cats = j.get("categories") or {}
-            jobs.append({"title": j.get("text", ""), "location": cats.get("location"), "team": cats.get("team"),
-                         "url": j.get("hostedUrl"), "updated": j.get("createdAt")})
-    elif ats == "ashby":
-        for j in data.get("jobs", []):
-            jobs.append({"title": j.get("title", ""), "location": j.get("location"), "team": j.get("department") or j.get("team"),
-                         "url": j.get("jobUrl"), "updated": j.get("publishedAt"), "remote": j.get("isRemote")})
-    elif ats == "workable":
-        for j in data.get("jobs", []):
-            jobs.append({"title": j.get("title", ""), "location": j.get("city") or j.get("country"),
-                         "team": j.get("department"), "url": j.get("url"), "updated": j.get("published_on")})
-    return jobs
-
-
-def hiring_signals(domain: str, html_hint: str = "", guess: bool = True) -> dict:
-    """Open roles from public ATS job-board APIs (Greenhouse, Lever, Ashby, Workable)."""
+def hiring_signals(domain: str, html_hint: str = "", guess: bool = True, company: str = "",
+                   refresh: bool = False) -> dict:
+    """Open roles from the company's public job board (see jobboards.SUPPORTED)."""
     domain = root_domain(domain)
-    boards: list[tuple[str, str, str]] = []  # (ats, token, matched_by)
-    for ats, pattern in _ATS_PATTERNS.items():
-        for token in dict.fromkeys(pattern.findall(html_hint or "")):
-            boards.append((ats, token, "link-on-site"))
+    boards = [(ats, token, "link-on-site") for ats, token in jobboards.find_boards(html_hint)]
     if not boards and guess:
         token = domain.split(".")[0]
-        boards = [(ats, token, "guessed-token") for ats in ("greenhouse", "lever", "ashby")]
-    jobs: list[dict] = []
-    used = None
+        boards = [(ats, token, "guessed-token") for ats in jobboards.GUESSABLE]
+    board, used = None, None
     lookup_errors: list[str] = []
     for ats, token, matched_by in boards:
-        found, error = _ats_jobs(ats, token)
+        found, error = jobboards.read_board(ats, token, refresh)
         if error:
             lookup_errors.append(error)
         if found is None:
@@ -383,21 +343,30 @@ def hiring_signals(domain: str, html_hint: str = "", guess: bool = True) -> dict
         linked = matched_by == "link-on-site"
         # A link on the site is authoritative, even when the board is empty. A guessed token only
         # counts when it has roles (an empty board under that name may be anyone's): keep the largest.
-        if len(found) > len(jobs) or (linked and used is None):
-            jobs, used = found, {"ats": ats, "token": token, "matched_by": matched_by}
-        if linked and found:
+        if (board is None and (linked or found.total)) or (board is not None and found.total > board.total):
+            board, used = found, {"ats": ats, "token": token, "matched_by": matched_by}
+        if linked and found.total:
             break
-    if used is None:
+    if board is None:
         note = ("no public job board found (the company may use another ATS, or not be hiring): "
                 "hiring is unknown, not zero")
         if lookup_errors:  # we could not even ask
             note = f"job board lookups failed ({'; '.join(lookup_errors[:3])}): hiring is unknown, not zero"
         return {"domain": domain, "open_roles": 0, "ats": None, "note": note}
-    # A guessed board is only as good as the name match, unless its postings live on the company's domain.
-    verified = used["matched_by"] == "link-on-site" or any(
-        root_domain(j["url"]) == domain for j in jobs if j.get("url"))
+
+    jobs = board.jobs
+    # A guessed board is only as good as the name match. It is confirmed when its postings live on the
+    # company's own domain, or when the board is registered under the name the company's site uses.
+    verified = used["matched_by"] == "link-on-site" or any(root_domain(j["url"]) == domain for j in jobs if j.get("url"))
+    board_company = board.company
+    if not verified and company:
+        if not board_company and board.ats == "greenhouse":
+            board_company = jobboards.greenhouse_company(board.token)
+        verified = _same_company(board_company, company)
     used["board_verified"] = verified
-    if not jobs:
+    if board_company:
+        used["board_company"] = board_company
+    if not board.total:
         return {"domain": domain, "open_roles": 0, **used, "by_department": {}, "top_locations": {}, "signals": [],
                 "sample_titles": [], "note": "the company's job board lists no open roles"}
     by_dept = Counter(_department(j["title"]) for j in jobs)
@@ -411,20 +380,31 @@ def hiring_signals(domain: str, html_hint: str = "", guess: bool = True) -> dict
         signals.append("hiring RevOps (GTM tooling decisions likely)")
     if any(re.search(r"\b(first|founding)\b", j["title"].lower()) for j in jobs):
         signals.append("founding/first-of-function hire (new team being built)")
+    notes = []
+    if board.total > len(jobs):
+        notes.append(f"departments, locations and signals are from the first {len(jobs)} of {board.total} roles")
+    if not verified:
+        notes.append(f"board found by guessing the token '{used['token']}' from the domain; "
+                     "check it is this company before quoting these roles")
     return {
         "domain": domain,
-        "open_roles": len(jobs),
+        "open_roles": board.total,
         **used,
         "by_department": dict(by_dept.most_common()),
         "top_locations": dict(locations.most_common(5)),
         "signals": signals,
         "sample_titles": [j["title"] for j in jobs[:15]],
-        **({} if verified else {"note": f"board found by guessing the token '{used['token']}' from the domain; "
-                                        "check it is this company before quoting these roles"}),
+        **({"note": "; ".join(notes)} if notes else {}),
     }
 
 
 # ---------------------------------------------------------------------- enrichment
+def company_name(page: Page, domain: str) -> str:
+    """What the site calls the company: schema.org name, then og:site_name, then the title's first part."""
+    name = organization_facts(page).get("name") or page.site_name or re.split(r"\s[|\-–—:]\s", page.title)[0].strip()
+    return str(name or domain)
+
+
 def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True, save: bool = True) -> dict:
     domain = root_domain(domain)
     if not domain:
@@ -469,7 +449,7 @@ def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True,
         "ok": True,
         "domain": domain,
         "url": home.url,
-        "name": facts.get("name") or page.site_name or re.split(r"\s[|\-–—:]\s", page.title)[0].strip() or domain,
+        "name": company_name(page, domain),
         "title": page.title,
         "description": page.description or (facts.get("description") or ""),
         "facts": {k: v for k, v in facts.items() if k in ("legalName", "foundingDate", "numberOfEmployees", "address", "founder")},
@@ -488,7 +468,7 @@ def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True,
         "about_sample": truncate(texts.get("about", ""), 1500),
     }
     if include_hiring:
-        profile["hiring"] = hiring_signals(domain, html_hint=all_html)
+        profile["hiring"] = hiring_signals(domain, html_hint=all_html, company=profile["name"])
     votes = _country_votes(domain, facts, page.phones, texts.get("about", "") + page.text,
                            (profile.get("hiring") or {}).get("top_locations"))
     profile["country_hints"] = [c for c, _ in votes.most_common()]

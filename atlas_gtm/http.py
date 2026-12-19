@@ -131,20 +131,23 @@ class Fetcher:
         use_cache: bool = True,
         check_robots: bool = True,
         max_bytes: int | None = None,
+        refresh: bool = False,
     ) -> Response:
-        """GET a URL. `check_robots=False` is for documented public APIs, not web pages."""
+        """GET a URL. `check_robots=False` is for documented public APIs, not web pages.
+        `refresh=True` skips the cached copy and replaces it with what the site says now."""
         if not url.startswith(("http://", "https://")):
             url = "https://" + url
         key = "GET " + str(httpx.URL(url, params=params or {}))
-        if use_cache and (hit := self._cache_get(key)):
+        if use_cache and not refresh and (hit := self._cache_get(key)):
             return hit
         if check_robots and not self.allowed_by_robots(url):
             return Response(url=url, status=0, ok=False, error="disallowed by robots.txt")
         return self._send("GET", url, key=key, params=params, headers=headers, use_cache=use_cache, max_bytes=max_bytes)
 
-    def post_json(self, url: str, payload: dict, *, headers: dict[str, str] | None = None, use_cache: bool = True) -> Response:
+    def post_json(self, url: str, payload: dict, *, headers: dict[str, str] | None = None, use_cache: bool = True,
+                  refresh: bool = False) -> Response:
         key = "POST " + url + " " + json.dumps(payload, sort_keys=True)
-        if use_cache and (hit := self._cache_get(key)):
+        if use_cache and not refresh and (hit := self._cache_get(key)):
             return hit
         return self._send("POST", url, key=key, json_body=payload, headers=headers, use_cache=use_cache)
 

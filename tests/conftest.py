@@ -57,6 +57,9 @@ class FakeFetcher:
         self.calls: list[str] = []
         self.overrides: dict[str, str] = {}
         self.responses: dict[str, Response] = {}
+        self.posts: list[tuple[str, dict]] = []
+        self.robots_blocked: set[str] = set()
+        self.post_replies: dict = {}  # url -> Response, or a function of the payload
 
     def serve(self, url: str, text: str = "", content_type: str = "text/html", status: int = 200,
               error: str | None = None, meta: dict | None = None) -> None:
@@ -66,7 +69,11 @@ class FakeFetcher:
             url=url.rstrip("/"), status=status, ok=ok, text=text, content_type=content_type, headers={},
             error=None if ok else error or f"HTTP {status}", meta=meta)
 
-    def get(self, url: str, *, params=None, headers=None, use_cache=True, check_robots=True, max_bytes=None) -> Response:
+    def allowed_by_robots(self, url: str) -> bool:
+        return url.rstrip("/") not in self.robots_blocked
+
+    def get(self, url: str, *, params=None, headers=None, use_cache=True, check_robots=True, max_bytes=None,
+            refresh=False) -> Response:
         if not url.startswith("http"):
             url = "https://" + url
         key = url.rstrip("/")
@@ -80,8 +87,12 @@ class FakeFetcher:
         name, ctype, headers_ = ROUTES[key]
         return Response(url=key, status=200, ok=True, text=fixture(name), content_type=ctype, headers=headers_)
 
-    def post_json(self, url, payload, *, headers=None, use_cache=True) -> Response:
-        return Response(url=url, status=404, ok=False, error="HTTP 404")
+    def post_json(self, url, payload, *, headers=None, use_cache=True, refresh=False) -> Response:
+        self.posts.append((url, payload))
+        reply = self.post_replies.get(url)
+        if reply is None:
+            return Response(url=url, status=404, ok=False, error="HTTP 404")
+        return reply(payload) if callable(reply) else reply
 
 
 @pytest.fixture(autouse=True)
