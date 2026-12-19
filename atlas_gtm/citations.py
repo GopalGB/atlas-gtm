@@ -223,5 +223,6 @@ def bibliography(sources: list[Source], cited_ids: set[int]) -> str:
     for src in sources:
         if src.id in cited_ids:
             age = f" ({src.page_age})" if src.page_age else ""
-            lines.append(f"[{src.id}] [{src.title}]({src.url}){age} - credibility: {src.tier}")
+            title = src.title.replace("[", "(").replace("]", ")")
+            lines.append(f"- [{src.id}] [{title}]({src.url}){age} - credibility: {src.tier}")
     return "\n".join(lines) + "\n"

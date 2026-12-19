@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import typer
 import yaml
@@ -32,10 +32,24 @@ def _run(tool: str, args: dict, pretty: bool | None) -> None:
     _emit(registry.call(tool, {k: v for k, v in args.items() if v is not None}), pretty)
 
 
+def _fail(message: str) -> NoReturn:
+    _emit({"ok": False, "error": message})
+    raise typer.Exit(1)
+
+
 def _load(path: Path | None) -> dict | None:
+    """Read a YAML or JSON file given on the command line; a bad path or file is a clean JSON error."""
     if path is None:
         return None
-    return yaml.safe_load(path.read_text())
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except OSError as e:
+        _fail(f"cannot read {path}: {e.strerror or e}")
+    except yaml.YAMLError as e:
+        _fail(f"{path} is not valid YAML/JSON: {e}")
+    if not isinstance(data, dict):
+        _fail(f"{path} must contain a mapping of fields, got {type(data).__name__}")
+    return data
 
 
 PRETTY = typer.Option(None, "--pretty/--compact", help="Pretty JSON (default: pretty only in a terminal).")
@@ -58,7 +72,7 @@ def tools_schema(fmt: str = typer.Option("anthropic", "--format", help="anthropi
     data = registry.export(fmt)
     text = json.dumps(data, indent=2)
     if out:
-        out.write_text(text)
+        out.write_text(text, encoding="utf-8")
         typer.echo(f"wrote {len(data)} tools to {out}")
     else:
         typer.echo(text)
@@ -68,7 +82,13 @@ def tools_schema(fmt: str = typer.Option("anthropic", "--format", help="anthropi
 def call_tool(tool: str, args: str = typer.Option("{}", "--args", help="JSON object of arguments"),
               args_file: Path = typer.Option(None, help="JSON/YAML file with arguments"), pretty: bool = PRETTY):
     """Call any tool by name: atlas call enrich_company --args '{"domain": "acme.com"}'"""
-    payload = _load(args_file) if args_file else json.loads(args)
+    if args_file:
+        payload = _load(args_file)
+    else:
+        try:
+            payload = json.loads(args)
+        except ValueError as e:
+            _fail(f"--args is not valid JSON: {e}")
     _emit(registry.call(tool, payload), pretty)
 
 
@@ -83,10 +103,11 @@ def mcp():
 @app.command("mcp-config")
 def mcp_config():
     """Print config snippets to connect Atlas to MCP clients."""
-    exe = "atlas"
-    typer.echo("Claude Code:\n  claude mcp add atlas-gtm -- atlas mcp\n")
+    # Desktop apps do not see your shell's PATH or virtualenv, so point them at this interpreter.
+    exe, args = sys.executable, ["-m", "atlas_gtm", "mcp"]
+    typer.echo(f"Claude Code:\n  claude mcp add atlas-gtm -- {exe} {' '.join(args)}\n")
     typer.echo("Claude Desktop / Cursor / Windsurf (mcpServers JSON):")
-    typer.echo(json.dumps({"mcpServers": {"atlas-gtm": {"command": exe, "args": ["mcp"],
+    typer.echo(json.dumps({"mcpServers": {"atlas-gtm": {"command": exe, "args": args,
                                                         "env": {"ATLAS_WORKSPACE": str(Path('workspace').resolve())}}}}, indent=2))
 
 
@@ -116,7 +137,11 @@ def research(question: str, url: list[str] = typer.Option(None, "--url", "-u", h
 @app.command()
 def report(title: str, draft: Path, ledger: str, pretty: bool = PRETTY):
     """Audit a markdown draft citing \\[n] markers and save it with a bibliography."""
-    _run("research_build_report", {"title": title, "markdown": draft.read_text(), "ledger_id": ledger}, pretty)
+    try:
+        markdown = draft.read_text(encoding="utf-8")
+    except OSError as e:
+        _fail(f"cannot read {draft}: {e.strerror or e}")
+    _run("research_build_report", {"title": title, "markdown": markdown, "ledger_id": ledger}, pretty)
 
 
 # ------------------------------------------------------------------ leads
@@ -140,7 +165,26 @@ def score(domains: list[str], icp: Path = typer.Option(..., help="ICP YAML/JSON 
     results = [registry.call("score_company", {"domain": d, "icp": icp_data}) for d in domains]
     rows = [r["result"] for r in results if r["ok"]]
     rows.sort(key=lambda r: r["score"], reverse=True)
-    _emit({"ok": True, "result": rows, "errors": [r for r in results if not r["ok"]]}, pretty)
+    errors = [{"domain": d, **{k: v for k, v in r.items() if k not in ("ok", "domain")}}
+              for d, r in zip(domains, results) if not r["ok"]]
+    if errors and not rows:
+        _emit({"ok": False, "error": f"none of the {len(domains)} domains could be scored", "errors": errors}, pretty)
+    _emit({"ok": True, "result": rows, "errors": errors}, pretty)
+
+
+@app.command()
+def qualify(query: str = typer.Argument(None, help="Market to search for (optional when --domain is given)"),
+            icp: Path = typer.Option(..., help="ICP YAML/JSON file"),
+            domain: list[str] = typer.Option(None, "--domain", "-d", help="repeatable"), limit: int = 10,
+            pretty: bool = PRETTY):
+    """Find, enrich and score accounts in one go: atlas qualify "fraud API India" --icp icp.yaml"""
+    _run("qualify_accounts", {"icp": _load(icp), "query": query, "domains": domain or None, "limit": limit}, pretty)
+
+
+@app.command()
+def changes(domain: str, pretty: bool = PRETTY):
+    """Re-read a company and report what changed since the last look (run on a schedule)."""
+    _run("account_changes", {"domain": domain}, pretty)
 
 
 @app.command()
@@ -159,10 +203,12 @@ def news(company: str, limit: int = 8, max_age_days: int = typer.Option(365, hel
 
 @app.command()
 def sequence(domain: str, offer: Path = typer.Option(..., help="Offer YAML/JSON file"), first_name: str = "",
-             segment: str = "", kind: str = typer.Option("cold_4_step", "--sequence"), pretty: bool = PRETTY):
+             segment: str = "", pain: str = typer.Option("", help="Overrides the offer file's pain"),
+             kind: str = typer.Option("cold_4_step", "--sequence", help="cold_4_step | trigger_based | linkedin_connect"),
+             pretty: bool = PRETTY):
     """Draft an evidence-backed outreach sequence (drafts only)."""
     _run("outreach_sequence", {"domain": domain, "offer": _load(offer), "first_name": first_name,
-                               "segment": segment, "sequence": kind}, pretty)
+                               "segment": segment, "pain": pain, "sequence": kind}, pretty)
 
 
 @app.command()

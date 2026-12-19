@@ -1,0 +1,27 @@
+name: release
+# Publishes to PyPI when a GitHub release is published. Uses PyPI trusted publishing, so no token
+# is stored in this repository. One-time setup on pypi.org (Publishing -> Add a pending publisher):
+#   project: atlas-gtm   owner/repo: this repository   workflow: release.yml   environment: pypi
+on:
+  release:
+    types: [published]
+jobs:
+  pypi:
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install build twine -e ".[dev]"
+      - run: ruff check . && pytest -q
+      - name: Tag must match the package version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: test "$TAG" = "v$(python -c 'import atlas_gtm; print(atlas_gtm.__version__)')"
+      - run: python -m build && twine check dist/*
+      - uses: pypa/gh-action-pypi-publish@release/v1

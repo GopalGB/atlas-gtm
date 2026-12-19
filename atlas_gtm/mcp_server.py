@@ -2,7 +2,7 @@
 
 Run:  atlas mcp           (stdio transport)
 The client's own model does the reasoning; Atlas tools spend zero LLM tokens.
-Works with the `mcp` Python SDK 2.x (MCPServer) and 1.x (FastMCP).
+Works with the `mcp` Python SDK 2.x (MCPServer) and 1.20+ (FastMCP).
 """
 
 from __future__ import annotations
@@ -18,8 +18,9 @@ from .registry import ToolSpec, call, specs
 INSTRUCTIONS = """Atlas GTM: research, lead-gen, sales and marketing tools. They run deterministic code
 (no LLM calls), so reason with your own model and use these for data. Start with atlas_status.
 Research: research_gather -> write your answer citing [source_id] -> research_check_citations ->
-research_build_report. Leads: discover_companies -> enrich_company -> score_company/score_accounts ->
-export_accounts. Every result is {"ok": bool, "result"|"error"}. Ask the user before crm_push_hubspot."""
+research_build_report. Leads: qualify_accounts (discover + enrich + score in one call), or step by step
+with discover_companies -> enrich_company -> score_company; then export_accounts. Every result is {"ok": true, "result": ...} or {"ok": false, "error": ...}; read the error
+and adapt. Unknown data is reported as missing, not as a negative. Ask the user before crm_push_hubspot."""
 
 
 def _annotations(spec: ToolSpec):
@@ -35,6 +36,13 @@ def _annotations(spec: ToolSpec):
     return ToolAnnotations(**values)
 
 
+def _error_result(text: str):
+    from mcp.types import CallToolResult, TextContent
+
+    flag = "is_error" if "is_error" in CallToolResult.model_fields else "isError"  # mcp 2.x / 1.x
+    return CallToolResult(content=[TextContent(type="text", text=text)], **{flag: True})
+
+
 def _handler(spec: ToolSpec):
     import anyio
 
@@ -46,14 +54,17 @@ def _handler(spec: ToolSpec):
         desc = spec.args_model.model_fields[p.name].description
         params.append(p.replace(annotation=Annotated[hint, Field(description=desc)] if desc else hint))
 
-    async def handler(**kwargs: Any) -> str:
+    async def handler(**kwargs: Any):
         # Tools do blocking network I/O; keep the event loop responsive. Compact JSON saves the
         # calling agent's context tokens.
         result = await anyio.to_thread.run_sync(lambda: call(spec.name, kwargs))
-        return json.dumps(result, separators=(",", ":"), ensure_ascii=False, default=str)
+        text = json.dumps(result, separators=(",", ":"), ensure_ascii=False, default=str)
+        if result.get("ok"):
+            return text
+        return _error_result(text)  # same JSON, flagged so clients can tell a failed call apart
 
-    handler.__signature__ = sig.replace(parameters=params, return_annotation=str)  # type: ignore[attr-defined]
-    handler.__annotations__ = {p.name: p.annotation for p in params} | {"return": str}
+    handler.__signature__ = sig.replace(parameters=params, return_annotation=Any)  # type: ignore[attr-defined]
+    handler.__annotations__ = {p.name: p.annotation for p in params} | {"return": Any}
     handler.__name__ = spec.name
     handler.__doc__ = spec.description
     return handler
@@ -73,6 +84,10 @@ def build_server():
 
 
 def main() -> None:
+    import logging
+
+    # The SDK turns on INFO logging; one stderr line per HTTP request drowns the client's MCP log.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     build_server().run("stdio")
 
 

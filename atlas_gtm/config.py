@@ -15,7 +15,7 @@ def _load_dotenv(path: Path = Path(".env")) -> None:
     """Minimal .env loader so we don't need python-dotenv. Existing env vars win."""
     if not path.is_file():
         return
-    for raw in path.read_text().splitlines():
+    for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -42,6 +42,8 @@ class Settings:
     max_fetch_bytes: int = 3_000_000
     cache_ttl_s: int = 24 * 3600  # repeated fetches/searches are free for a day
     max_parallel: int = 4
+    render: str = "off"  # off | js | blocked: read pages with a headless browser (see render.py)
+    browser_path: str | None = None  # Chromium to use; default is the one Playwright installed
 
     # --- Search providers (all optional; keyless ones work out of the box) ---------
     searxng_url: str | None = None  # self-hosted, free general web search (see docker-compose.yml)
@@ -79,6 +81,8 @@ class Settings:
             max_fetch_bytes=int(env("ATLAS_MAX_FETCH_BYTES", "3000000")),
             cache_ttl_s=int(env("ATLAS_CACHE_TTL", str(24 * 3600))),
             max_parallel=int(env("ATLAS_MAX_PARALLEL", "4")),
+            render=env("ATLAS_RENDER", "off"),
+            browser_path=env("ATLAS_BROWSER_PATH") or None,
             searxng_url=env("SEARXNG_URL") or None,
             brave_api_key=env("BRAVE_API_KEY") or None,
             tavily_api_key=env("TAVILY_API_KEY") or None,

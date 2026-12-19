@@ -15,16 +15,18 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import render
 from .citations import SourceRegistry, bibliography, validate_report_citations
 from .config import get_settings
-from .extract import parse_html
-from .http import fetcher
+from .extract import page_from_response
 from .rank import coverage, jaccard, numbers_in, rank_passages, split_sentences, tokenize
 from .search import search
 from .store import slugify
@@ -49,20 +51,21 @@ class Ledger:
 
     @classmethod
     def new(cls, question: str) -> Ledger:
-        return cls(id=f"{slugify(question, 40)}-{int(time.time()) % 1_000_000}", question=question, created_at=time.time())
+        # random suffix: two gathers for the same question must not share (and overwrite) a ledger
+        return cls(id=f"{slugify(question, 40)}-{secrets.token_hex(3)}", question=question, created_at=time.time())
 
     @classmethod
     def load(cls, ledger_id: str) -> Ledger:
         path = _ledger_dir() / f"{slugify(ledger_id, 80)}.json"
         if not path.is_file():
             raise FileNotFoundError(f"no ledger '{ledger_id}' in {path.parent}")
-        d = json.loads(path.read_text())
+        d = json.loads(path.read_text(encoding="utf-8"))
         return cls(id=d["id"], question=d["question"], created_at=d["created_at"],
                    registry=SourceRegistry.restore(d["sources"]), evidence=d["evidence"], failed=d.get("failed", []))
 
     def save(self) -> Path:
         path = _ledger_dir() / f"{slugify(self.id, 80)}.json"
-        path.write_text(json.dumps(self.to_dict(), indent=1))
+        path.write_text(json.dumps(self.to_dict(), indent=1), encoding="utf-8")
         return path
 
     def to_dict(self) -> dict:
@@ -77,14 +80,15 @@ class Ledger:
 
 
 def _fetch_page(url: str):
-    resp = fetcher().get(url)
+    resp = render.get(url)
     if not resp.ok:
         return url, None, resp.error
-    if "pdf" in resp.content_type:
-        return url, None, "PDF not supported by the extractive reader (fetch an HTML version)"
-    if "html" not in resp.content_type and "xml" not in resp.content_type and not resp.text.lstrip().startswith("<"):
-        return url, None, f"unsupported content-type {resp.content_type}"
-    return resp.url, parse_html(resp.text, resp.url), None
+    page, reason = page_from_response(resp)
+    return resp.url, page, reason
+
+
+# The MCP server runs tools in threads, so two gathers can extend the same ledger at once.
+_ledger_lock = threading.Lock()
 
 
 def gather(
@@ -97,55 +101,92 @@ def gather(
     focus_terms: list[str] | None = None,
 ) -> dict:
     s = get_settings()
-    ledger = Ledger.load(ledger_id) if ledger_id else Ledger.new(question)
+    if ledger_id:
+        Ledger.load(ledger_id)  # a wrong id should fail before we spend time fetching
     search_errors: dict = {}
     candidates: list[dict] = []
     if urls:
-        candidates = [{"url": u, "title": "", "snippet": "", "published": None} for u in urls]
+        candidates = [{"url": u, "title": "", "snippet": "", "published": None} for u in dict.fromkeys(urls)]
     else:
         sr = search(question, sources or ["web", "news", "wikipedia"], limit=max(4, max_sources))
         candidates, search_errors = sr["results"], sr["errors"]
 
     to_fetch = [c for c in candidates if urlsplit(c["url"]).netloc not in _UNFETCHABLE_HOSTS][:max_sources]
     snippet_only = [c for c in candidates if urlsplit(c["url"]).netloc in _UNFETCHABLE_HOSTS][:max_sources]
-    meta = {c["url"]: c for c in candidates}
 
     with ThreadPoolExecutor(max_workers=s.max_parallel) as pool:
         fetched = list(pool.map(_fetch_page, [c["url"] for c in to_fetch]))
 
     # Build one corpus of sentences across all pages so IDF is global.
-    sentences: list[tuple[int, str]] = []  # (source_id, sentence)
+    pages: list[tuple[dict, str, object]] = []  # (candidate, final url, Page)
+    sentences: list[tuple[int, str]] = []  # (index into pages, sentence)
     failed_now: list[dict] = []
-    for requested, (final_url, page, err) in zip((c["url"] for c in to_fetch), fetched):
+    for cand, (final_url, page, err) in zip(to_fetch, fetched):
         if page is None:
-            failed_now.append({"url": requested, "error": err})
+            failed_now.append({"url": cand["url"], "error": err})
             continue
-        title = page.title or meta.get(requested, {}).get("title") or final_url
-        src = ledger.registry.add(final_url, title, meta.get(requested, {}).get("published"))
         headings = {_norm(h) for _, h in page.headings} | {_norm(page.title)}
-        sentences.extend((src.id, sent) for sent in split_sentences(page.text) if not _is_headline(sent, headings))
+        sentences.extend((len(pages), sent) for sent in split_sentences(page.text) if not _is_headline(sent, headings))
+        pages.append((cand, final_url, page))
 
-    new_evidence: list[dict] = []
-    next_id = len(ledger.evidence) + 1
+    picked: list[tuple[float, int, str]] = []  # (score, index into pages, sentence), best first
     if sentences:
         ranked = rank_passages(question, [sent for _, sent in sentences], k=len(sentences), extra_terms=focus_terms)
-        per_source: dict[int, list[list[str]]] = {}
+        per_page: dict[int, list[list[str]]] = {}
         for score, idx in ranked:
-            source_id, sent = sentences[idx]
-            chosen = per_source.setdefault(source_id, [])
+            page_idx, sent = sentences[idx]
+            chosen = per_page.setdefault(page_idx, [])
             if len(chosen) >= quotes_per_source:
                 continue
             toks = tokenize(sent)
             if any(jaccard(toks, c) > 0.8 for c in chosen):
                 continue
             chosen.append(toks)
-            new_evidence.append({"id": f"E{next_id}", "source_id": source_id, "quote": sent,
-                                 "score": round(score, 2), "kind": "page-quote"})
-            next_id += 1
+            picked.append((score, page_idx, sent))
 
-    for c in snippet_only:
-        if not (c.get("title") or c.get("snippet")):
+    quoted = {page_idx for _, page_idx, _ in picked}
+    no_quotes = [
+        {"url": final_url, "reason": "the page has almost no text (rendered by JavaScript, or behind a login?)"
+         if page.word_count < 40 else "no sentence matched the question; try focus_terms or a narrower question"}
+        for i, (_, final_url, page) in enumerate(pages) if i not in quoted
+    ]
+    headlines = [c for c in snippet_only if c.get("title") or c.get("snippet")]
+    if not picked and not headlines:
+        # Nothing to cite. Say why instead of handing back an empty ledger.
+        if failed_now or no_quotes:
+            why = f"no evidence gathered from {len(to_fetch)} page(s)"
+        elif search_errors:
+            why = "no evidence gathered: the search returned nothing"
+        else:
+            why = "no evidence gathered: no pages to read"
+        return {"ok": False, "error": why, "failed": failed_now, "no_quotes": no_quotes, "search_errors": search_errors,
+                **({"ledger_id": ledger_id} if ledger_id else {})}
+
+    with _ledger_lock:
+        return _record(question, ledger_id, pages, picked, headlines, failed_now, no_quotes, search_errors)
+
+
+def _record(question, ledger_id, pages, picked, headlines, failed_now, no_quotes, search_errors) -> dict:
+    """Add the picked quotes to the ledger (creating it if needed) and report what is new."""
+    ledger = Ledger.load(ledger_id) if ledger_id else Ledger.new(question)
+    # Only pages that gave a quote become sources, numbered in the order the URLs were given.
+    source_ids: dict[int, int] = {}
+    for page_idx in sorted({page_idx for _, page_idx, _ in picked}):
+        cand, final_url, page = pages[page_idx]
+        title = page.title or cand.get("title") or final_url
+        source_ids[page_idx] = ledger.registry.add(final_url, title, cand.get("published") or page.published or None).id
+
+    new_evidence: list[dict] = []
+    next_id = len(ledger.evidence) + 1
+    already = {(e["source_id"], e["quote"]) for e in ledger.evidence}
+    for score, page_idx, sent in picked:
+        if (source_ids[page_idx], sent) in already:  # the same page gathered twice
             continue
+        new_evidence.append({"id": f"E{next_id}", "source_id": source_ids[page_idx], "quote": sent,
+                             "score": round(score, 2), "kind": "page-quote"})
+        next_id += 1
+
+    for c in headlines:
         publisher = (c.get("extra") or {}).get("publisher")
         src = ledger.registry.add(c["url"], f"{c.get('title', '')}" + (f" ({publisher})" if publisher else ""), c.get("published"))
         new_evidence.append({"id": f"E{next_id}", "source_id": src.id, "quote": c.get("title", ""),
@@ -194,6 +235,7 @@ def gather(
         ],
         "evidence": new_evidence,
         "failed": failed_now,
+        "no_quotes": no_quotes,
         "search_errors": search_errors,
         "possible_conflicts": conflicts[:10],
         "totals": {"sources": len(ledger.registry), "evidence": len(ledger.evidence)},
@@ -309,6 +351,9 @@ def check_citations(markdown: str, ledger_id: str) -> dict:
             issues.append({"sentence": claim, "problem": f"cites unknown source ids {bad}"})
         pool = [e for i in ids if i in valid for e in by_source.get(i, [])]
         if not pool:
+            known = [i for i in ids if i in valid]
+            if known:  # a real source, but the ledger holds no quote from it to check against
+                issues.append({"sentence": claim, "problem": f"cannot be checked: no quotes in the ledger for {known}"})
             continue
         res = _support(claim, pool)
         if res["verdict"] == "supported":
@@ -343,7 +388,7 @@ def build_report(title: str, markdown: str, ledger_id: str, save: bool = True) -
         folder = Path(get_settings().workspace) / "reports"
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / f"{slugify(title)}.md"
-        path.write_text(doc)
+        path.write_text(doc, encoding="utf-8")
         out["path"] = str(path)
     else:
         out["markdown"] = doc

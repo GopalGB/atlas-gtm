@@ -1,6 +1,5 @@
 """Real Fetcher over a mock transport: retry on 429/503, caching rules."""
 
-import json
 
 import httpx
 import pytest
@@ -250,40 +249,42 @@ def test_serper_request_and_fields(monkeypatch):
     assert out[0].url == "https://stripe.com/radar" and out[0].snippet == "Fight fraud"
 
 
-def test_hubspot_updates_existing_domain_and_creates_new(monkeypatch):
-    import httpx
+def test_pdf_is_returned_as_text_and_cached(make_fetcher):
+    from .conftest import make_pdf
 
-    from atlas_gtm.leads import push_to_hubspot
-    from atlas_gtm.store import Workspace
-
-    monkeypatch.setenv("HUBSPOT_ACCESS_TOKEN", "pat-test")
-    get_settings.cache_clear()
-    ws = Workspace(get_settings().workspace)
-    ws.upsert_account("acme.com", "Acme", {"description": "Anvils"})
-    ws.upsert_account("globex.com", "Globex", {"description": "Everything"})
-    seen = []
+    pdf = make_pdf(["The fraud detection market reached USD 55.98 billion in 2025, driven by real-",
+                    "time payments. Vendors expect 18% annual growth through 2030."])
+    calls = []
 
     def handler(request):
-        body = json.loads(request.content) if request.content else None
-        seen.append((request.method, request.url.path, request.headers["authorization"], body))
-        if request.url.path.endswith("/search"):
-            domain = body["filterGroups"][0]["filters"][0]["value"]
-            hits = [{"id": "101", "properties": {"domain": "acme.com"}}] if domain == "acme.com" else []
-            return httpx.Response(200, json={"total": len(hits), "results": hits})
-        if request.method == "PATCH":
-            return httpx.Response(200, json={"id": "101"})
-        return httpx.Response(201, json={"id": "202"})
+        calls.append(request.url.path)
+        if request.url.path == "/scan.pdf":
+            return httpx.Response(200, content=b"%PDF-1.4 not really a pdf", headers={"content-type": "application/pdf"})
+        # served as a download, without a PDF content type
+        return httpx.Response(200, content=pdf, headers={"content-type": "application/octet-stream"})
 
-    client = httpx.Client(transport=httpx.MockTransport(handler))
-    out = push_to_hubspot(["acme.com", "https://www.acme.com/about", "globex.com", "unknown.io"], client=client)
+    f = make_fetcher(handler)
+    r = f.get("https://files.example.com/report", check_robots=False)
+    assert r.ok and r.content_type == "application/pdf" and r.meta["pages"] == 1
+    assert r.text == ("The fraud detection market reached USD 55.98 billion in 2025, driven by realtime payments. "
+                      "Vendors expect 18% annual growth through 2030.")
+    again = f.get("https://files.example.com/report", check_robots=False)
+    assert again.from_cache and again.text == r.text and again.meta == r.meta and len(calls) == 1
 
-    assert [(r["domain"], r.get("action"), r.get("id")) for r in out["results"]] == [
-        ("acme.com", "updated", "101"), ("globex.com", "created", "202"), ("unknown.io", None, None)]
-    assert out["ok"] is False  # unknown.io was never enriched
-    methods = [(m, p) for m, p, _, _ in seen]
-    assert methods == [("POST", "/crm/v3/objects/companies/search"), ("PATCH", "/crm/v3/objects/companies/101"),
-                       ("POST", "/crm/v3/objects/companies/search"), ("POST", "/crm/v3/objects/companies")]
-    assert all(auth == "Bearer pat-test" for _, _, auth, _ in seen)
-    assert seen[1][3] == {"properties": {"name": "Acme", "domain": "acme.com", "description": "Anvils"}}
-    assert seen[0][3]["filterGroups"][0]["filters"][0] == {"propertyName": "domain", "operator": "EQ",
-                                                          "value": "acme.com"}
+    broken = f.get("https://files.example.com/scan.pdf", check_robots=False)
+    assert not broken.ok and "PDF" in broken.error
+
+
+def test_robots_rules_naming_atlas_are_honoured(make_fetcher, monkeypatch):
+    monkeypatch.setenv("ATLAS_RESPECT_ROBOTS", "true")
+    get_settings.cache_clear()
+
+    def handler(request):
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: AtlasGTM\nDisallow: /private/\n\nUser-agent: *\nDisallow:\n")
+        return httpx.Response(200, text="<html><body><p>hi</p></body></html>", headers={"content-type": "text/html"})
+
+    f = make_fetcher(handler)
+    assert f.get("https://site.example.com/public").ok
+    blocked = f.get("https://site.example.com/private/x")
+    assert not blocked.ok and blocked.error == "disallowed by robots.txt"

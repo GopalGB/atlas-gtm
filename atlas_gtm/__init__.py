@@ -9,4 +9,4 @@ framework) can call it and spend its *own* reasoning, not ours. The optional
 from .config import Settings, get_settings
 
 __all__ = ["Settings", "get_settings"]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

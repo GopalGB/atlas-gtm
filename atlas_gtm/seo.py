@@ -27,7 +27,8 @@ def _syllables(word: str) -> int:
 
 
 def flesch_reading_ease(text: str) -> float | None:
-    sentences = max(1, len(re.findall(r"[.!?]+", text)))
+    # a line without a full stop (heading, table cell, bullet) still ends a sentence
+    sentences = sum(max(1, len(re.findall(r"[.!?]+(?=\s|$)", ln))) for ln in text.splitlines() if ln.strip()) or 1
     words = re.findall(r"[A-Za-z]+", text)
     if len(words) < 30:
         return None
@@ -90,7 +91,7 @@ def seo_audit(url: str, keyword: str | None = None) -> dict:
         for field, sev in (("in_title", "high"), ("in_h1", "medium"), ("in_first_100_words", "low")):
             if not kw[field]:
                 issue(sev, f"keyword not {field.replace('_', ' ')}", f"use '{keyword}' naturally {field.replace('in_', 'in the ').replace('_', ' ')}")
-        if density > 3:
+        if density > 3 and count >= 4:  # one mention on a short page is not stuffing
             issue("medium", f"keyword density {density}%", "reduce repetition; write for readers")
 
     penalty = {"high": 15, "medium": 8, "low": 3}
@@ -148,6 +149,8 @@ def content_gap(target_url: str, competitor_urls: list[str], min_share: float = 
 def serp_snapshot(query: str, limit: int = 10) -> dict:
     """What currently ranks for a query (needs a configured web search provider)."""
     sr = search(query, ["web"], limit=limit)
+    if not sr["results"] and sr["errors"]:
+        return {"ok": False, "error": next(iter(sr["errors"].values())), "query": query}
     titles = " ".join(r["title"] for r in sr["results"])
     return {
         "query": query,
@@ -169,17 +172,18 @@ def watch_page(url: str, max_changes: int = 40) -> dict:
     path = folder / f"{slugify(url, 80)}-{hashlib.sha1(url.encode()).hexdigest()[:8]}.json"
     lines = [ln for ln in page.text.splitlines() if ln.strip()]
     digest = hashlib.sha256("\n".join(lines).encode()).hexdigest()
-    previous = json.loads(path.read_text()) if path.is_file() else None
-    path.write_text(json.dumps({"url": resp.url, "at": time.time(), "hash": digest, "lines": lines}))
+    previous = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    path.write_text(json.dumps({"url": resp.url, "at": time.time(), "hash": digest, "lines": lines}), encoding="utf-8")
+    since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(previous["at"])) if previous else None
     if previous is None:
-        return {"url": resp.url, "ok": True, "status": "first snapshot saved", "lines": len(lines)}
+        return {"url": resp.url, "ok": True, "status": "first snapshot saved", "changed": None, "lines": len(lines)}
     if previous["hash"] == digest:
-        return {"url": resp.url, "ok": True, "changed": False, "previous_at": previous["at"]}
+        return {"url": resp.url, "ok": True, "changed": False, "previous_at": since}
     added, removed = [], []
     for ln in difflib.unified_diff(previous["lines"], lines, lineterm="", n=0):
         if ln.startswith("+") and not ln.startswith("+++"):
             added.append(ln[1:])
         elif ln.startswith("-") and not ln.startswith("---"):
             removed.append(ln[1:])
-    return {"url": resp.url, "ok": True, "changed": True, "previous_at": previous["at"],
+    return {"url": resp.url, "ok": True, "changed": True, "previous_at": since,
             "added": added[:max_changes], "removed": removed[:max_changes]}

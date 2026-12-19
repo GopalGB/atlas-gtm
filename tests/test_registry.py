@@ -52,3 +52,21 @@ def test_company_news_drops_old_items_and_sorts_newest_first(monkeypatch):
     out = tools.company_news("Acme", limit=5)
     assert [r["title"] for r in out["results"]] == ["new product", "raised Series C", "undated mention"]
     assert out["dropped_as_old"] == 1 and out["results"][0]["age_days"] == 3
+
+
+def test_status_reports_saved_work_without_creating_a_workspace(tmp_path, monkeypatch):
+    from atlas_gtm import config
+
+    monkeypatch.setenv("ATLAS_WORKSPACE", str(tmp_path / "fresh"))
+    config.get_settings.cache_clear()
+    status = registry.call("atlas_status")["result"]
+    assert status["saved"] == {"accounts": 0, "ledgers": 0} and not (tmp_path / "fresh").exists()
+    registry.call("save_note", {"title": "n", "content": "c"})
+    assert (tmp_path / "fresh" / "atlas.db").is_file()
+
+
+def test_tool_reported_failure_is_lifted_to_the_top_level():
+    gone = registry.call("fetch_page", {"url": "https://gone.example.com/x"})
+    assert gone == {"ok": False, "error": "HTTP 404", "url": "https://gone.example.com/x"}
+    page = registry.call("fetch_page", {"url": "https://acmepay.io"})
+    assert page["ok"] is True and "ok" not in page["result"]
