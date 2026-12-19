@@ -367,6 +367,18 @@ def crm_push_hubspot(domains: list[str]) -> dict:
     return _leads.push_to_hubspot(domains)
 
 
+@tool("leads")
+def account_changes(domain: str) -> dict:
+    """Read a company again and report what changed since the last enrichment: open roles by department,
+    technologies added or dropped, pricing, key pages, messaging. The first call saves the baseline. Run it
+    on a schedule for your target accounts: changes are trigger events, and outreach_hooks uses fresh ones.
+
+    Args:
+        domain: Company domain.
+    """
+    return _leads.account_changes(domain)
+
+
 # =============================================================================== sales
 @tool("sales")
 def company_news(company: str, limit: int = 8, max_age_days: int = 365) -> dict:

@@ -182,6 +182,12 @@ def qualify(query: str = typer.Argument(None, help="Market to search for (option
 
 
 @app.command()
+def changes(domain: str, pretty: bool = PRETTY):
+    """Re-read a company and report what changed since the last look (run on a schedule)."""
+    _run("account_changes", {"domain": domain}, pretty)
+
+
+@app.command()
 def export(min_score: float = 0, fmt: str = typer.Option("csv", "--format"), path: str = None, pretty: bool = PRETTY):
     """Export enriched accounts to CSV/JSON."""
     _run("export_accounts", {"min_score": min_score, "format": fmt, "path": path}, pretty)

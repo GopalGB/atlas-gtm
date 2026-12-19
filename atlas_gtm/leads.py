@@ -11,6 +11,7 @@ import csv
 import io
 import json
 import re
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
@@ -409,15 +410,16 @@ def company_name(page: Page, domain: str) -> str:
 
 
 def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True, save: bool = True,
-                   include_firmographics: bool = True) -> dict:
+                   include_firmographics: bool = True, refresh: bool = False) -> dict:
+    """`refresh=True` reads the site and job board again instead of using the day's cached copies."""
     domain = root_domain(domain)
     if not domain:
         return {"domain": domain, "ok": False, "error": "not a domain or URL"}
     f = fetcher()
-    home = f.get(f"https://{domain}")
+    home = f.get(f"https://{domain}", refresh=refresh)
     if not home.ok and "." in domain and not domain.replace(".", "").isdigit():
         first = home
-        home = f.get(f"https://www.{domain}")
+        home = f.get(f"https://www.{domain}", refresh=refresh)
         if not home.ok:
             home = first  # the bare domain's error is the one worth reporting
     if not home.ok:
@@ -430,7 +432,7 @@ def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True,
     texts = {"home": page.text}
     priority = [k for k in ("about", "pricing", "careers", "customers") if k in pages][:max_pages]
     with ThreadPoolExecutor(max_workers=4) as pool:
-        for kind, resp in zip(priority, pool.map(lambda k: f.get(pages[k]), priority)):
+        for kind, resp in zip(priority, pool.map(lambda k: f.get(pages[k], refresh=refresh), priority)):
             if resp.ok:
                 sub = parse_html(resp.text, resp.url)
                 texts[kind] = sub.text
@@ -452,6 +454,7 @@ def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True,
     profile = {
         "ok": True,
         "domain": domain,
+        "enriched_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "url": home.url,
         "name": company_name(page, domain),
         "title": page.title,
@@ -472,10 +475,10 @@ def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True,
         "about_sample": truncate(texts.get("about", ""), 1500),
     }
     if include_hiring:
-        profile["hiring"] = hiring_signals(domain, html_hint=all_html, company=profile["name"])
+        profile["hiring"] = hiring_signals(domain, html_hint=all_html, company=profile["name"], refresh=refresh)
     firmo = None
     if include_firmographics:
-        firmo, firmo_error = firmographics.lookup(domain)
+        firmo, firmo_error = firmographics.lookup(domain, refresh)
         profile["firmographics"] = firmo if firmo or not firmo_error else {"error": firmo_error}
     if firmo:
         # The company's own site wins; the public record fills what the site does not say.
@@ -491,6 +494,96 @@ def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True,
     if save:
         Workspace(get_settings().workspace).upsert_account(domain, profile["name"], profile)
     return profile
+
+
+# ---------------------------------------------------------------------- changes since the last look
+_PRICING_FLAGS = {"free_plan": "a free plan", "free_trial": "a free trial", "contact_sales": "contact-sales pricing",
+                  "per_seat": "per-seat pricing", "usage_based": "usage-based pricing", "enterprise_tier": "an enterprise tier"}
+
+
+def diff_profiles(old: dict, new: dict) -> list[dict]:
+    """What changed between two enrichments of the same company, as {kind, change, ...detail} items."""
+    out: list[dict] = []
+
+    def add(kind: str, change: str, **detail) -> None:
+        out.append({"kind": kind, "change": change, **detail})
+
+    oh, nh = old.get("hiring") or {}, new.get("hiring") or {}
+    if nh.get("ats") and not oh.get("ats"):
+        add("hiring", f"job board found ({nh['ats']}): {nh.get('open_roles', 0)} open roles", to=nh.get("open_roles", 0))
+    elif nh.get("ats") and oh.get("ats"):
+        was, now = oh.get("open_roles", 0), nh.get("open_roles", 0)
+        if was != now:
+            add("hiring", f"open roles {was} -> {now}", **{"from": was, "to": now})
+        ob, nb = oh.get("by_department") or {}, nh.get("by_department") or {}
+        for dept in sorted(set(ob) | set(nb)):
+            if dept != "other" and abs(nb.get(dept, 0) - ob.get(dept, 0)) >= 2:
+                add("hiring", f"{dept} roles {ob.get(dept, 0)} -> {nb.get(dept, 0)}", department=dept,
+                    **{"from": ob.get(dept, 0), "to": nb.get(dept, 0)})
+        for sig in nh.get("signals") or []:
+            if sig.split(" (")[0] not in {s.split(" (")[0] for s in oh.get("signals") or []}:
+                add("hiring", f"new signal: {sig}", signal=sig)
+
+    ot = {t["name"]: t["category"] for t in old.get("tech") or []}
+    nt = {t["name"]: t["category"] for t in new.get("tech") or []}
+    for name in sorted(set(nt) - set(ot)):
+        add("tech", f"started using {name} ({nt[name]})", tech=name, category=nt[name])
+    for name in sorted(set(ot) - set(nt)):
+        add("tech", f"stopped using {name} ({ot[name]})", tech=name, category=ot[name])
+
+    op, np_ = old.get("pricing") or {}, new.get("pricing") or {}
+    if op and np_:  # both looks read a pricing page, so a difference is a real change
+        for flag, label in _PRICING_FLAGS.items():
+            if bool(op.get(flag)) != bool(np_.get(flag)):
+                add("pricing", f"{'added' if np_.get(flag) else 'dropped'} {label}", flag=flag)
+        added = [x for x in np_.get("price_points") or [] if x not in (op.get("price_points") or [])]
+        gone = [x for x in op.get("price_points") or [] if x not in (np_.get("price_points") or [])]
+        if added or gone:
+            add("pricing", "price points changed", added=added, removed=gone)
+
+    okinds, nkinds = set(old.get("pages") or {}), set(new.get("pages") or {})
+    for kind in sorted(nkinds - okinds):
+        add("pages", f"new {kind} page", page=kind, url=new["pages"][kind])
+    for kind in sorted(okinds - nkinds):
+        add("pages", f"{kind} page no longer linked from the home page", page=kind)
+
+    for field_, label in (("title", "home page title"), ("description", "site description")):
+        if (old.get(field_) or "") != (new.get(field_) or "") and new.get(field_):
+            add("messaging", f"{label} changed", **{"from": old.get(field_) or "", "to": new[field_]})
+    oe, ne = old.get("employees") or {}, new.get("employees") or {}
+    if ne and (oe.get("min"), oe.get("max")) != (ne.get("min"), ne.get("max")):
+        add("size", f"employees {oe.get('min') or '?'}-{oe.get('max') or '?'} -> {ne.get('min')}-{ne.get('max')}")
+    return out
+
+
+def account_changes(domain: str) -> dict:
+    """Read the company again and report what changed since the saved enrichment. The first call for a
+    company saves the baseline. Each later call with changes is appended to workspace/changes/."""
+    domain = root_domain(domain)
+    ws = Workspace(get_settings().workspace)
+    saved = ws.get_account(domain)
+    new = enrich_company(domain, save=False, refresh=bool(saved))
+    if not new.get("ok", True):
+        return new
+    if not saved or not saved["data"].get("ok", True):
+        ws.upsert_account(domain, new["name"], new)
+        return {"domain": domain, "status": "first snapshot saved", "changed": None,
+                "next": "call again later (e.g. weekly) to see what changed"}
+    old = saved["data"]
+    since = old.get("enriched_at") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(saved["updated_at"]))
+    changes = diff_profiles(old, new)
+    if changes:
+        new["last_changes"] = {"since": since, "at": new["enriched_at"], "changes": changes}
+        folder = ws.root / "changes"
+        folder.mkdir(parents=True, exist_ok=True)
+        with open(folder / f"{domain}.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(new["last_changes"], ensure_ascii=False) + "\n")
+    elif old.get("last_changes"):
+        new["last_changes"] = old["last_changes"]  # still the latest thing we know changed
+    ws.upsert_account(domain, new["name"], new)
+    return {"domain": domain, "name": new["name"], "changed": bool(changes), "since": since, "changes": changes,
+            "next": "score_company to re-score; outreach_hooks turns recent changes into openers" if changes else
+                    "nothing changed since the last look"}
 
 
 # ---------------------------------------------------------------------- scoring

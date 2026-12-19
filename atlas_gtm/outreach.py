@@ -4,8 +4,11 @@ with merge fields, and an email linter. Atlas never sends email - it produces dr
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 
 from pydantic import BaseModel, Field
+
+_EVENT_HOOKS = ("change", "hiring", "news")  # hooks about something that happened, not something that is
 
 
 class Offer(BaseModel):
@@ -73,6 +76,7 @@ def render(template: str, fields: dict) -> tuple[str, list[str]]:
 
 
 # On most websites, so they say nothing about the account.
+_HOOK_TECH = {"payments", "marketing-automation", "crm", "abm", "chat", "ecommerce", "analytics"}
 _UBIQUITOUS_TECH = {"Google Analytics", "Google Tag Manager", "Facebook Pixel", "Meta Pixel", "Hotjar", "Microsoft Clarity"}
 
 
@@ -97,10 +101,51 @@ def display_name(name: str) -> str:
     return short or (name or "").strip()
 
 
+CHANGE_HOOK_MAX_AGE_DAYS = 45  # an old change is not a trigger any more
+
+
+def _when(since: str, at: str) -> str:
+    """'in the last 3 weeks' for the gap between two ISO timestamps."""
+    try:
+        days = (datetime.fromisoformat(at.replace("Z", "+00:00")) - datetime.fromisoformat(since.replace("Z", "+00:00"))).days
+    except ValueError:
+        return "recently"
+    if days < 2:
+        return "in the last day"
+    if days < 14:
+        return f"in the last {days} days"
+    return f"in the last {round(days / 7)} weeks" if days < 60 else f"in the last {round(days / 30)} months"
+
+
+def _change_hooks(name: str, record: dict) -> list[dict]:
+    """Openers from what account_changes saw change: the strongest triggers we have, while they are fresh."""
+    try:
+        seen = datetime.fromisoformat(str(record.get("at", "")).replace("Z", "+00:00"))
+    except ValueError:
+        return []
+    if (datetime.now(timezone.utc) - seen).days > CHANGE_HOOK_MAX_AGE_DAYS:
+        return []
+    when = _when(record.get("since", ""), record["at"])
+    evidence = f"Atlas snapshots {record.get('since', '')[:10]} vs {record['at'][:10]}"
+    hooks = []
+    for c in record.get("changes") or []:
+        if c["kind"] == "hiring" and c.get("department") and c.get("to", 0) > c.get("from", 0):
+            hooks.append({"hook": f"Noticed {name}'s open {c['department']} roles went from {c['from']} to {c['to']} {when}.",
+                          "hook_short": f"{name}'s {c['department']} hiring", "evidence": evidence, "type": "change"})
+        elif c["kind"] == "tech" and c["change"].startswith("started") and c.get("category") in _HOOK_TECH:
+            hooks.append({"hook": f"Saw {name} added {c['tech']} to the site {when}.",
+                          "hook_short": f"{name} + {c['tech']}", "evidence": evidence, "type": "change"})
+        elif c["kind"] == "pricing":
+            hooks.append({"hook": f"Noticed {name} changed its pricing {when} ({c['change']}).",
+                          "hook_short": f"{name}'s pricing change", "evidence": evidence, "type": "change"})
+    return hooks[:2]
+
+
 def personalization_hooks(profile: dict, news: list[dict] | None = None) -> list[dict]:
     """Deterministic, evidence-backed opening lines from an enrichment profile (+ optional news results)."""
     hooks: list[dict] = []
     name = display_name(profile.get("name") or "") or profile.get("domain", "your team")
+    hooks.extend(_change_hooks(name, profile.get("last_changes") or {}))
     hiring = profile.get("hiring") or {}
     if hiring.get("open_roles"):
         by = hiring.get("by_department", {})
@@ -115,8 +160,7 @@ def personalization_hooks(profile: dict, news: list[dict] | None = None) -> list
             hooks.append({"hook": f"Looks like {name} is {sig}.", "hook_short": f"{name} is {sig.split(' (')[0]}",
                           "evidence": src, "type": "hiring"})
     for t in profile.get("tech", [])[:12]:
-        if t["category"] in {"payments", "marketing-automation", "crm", "abm", "chat", "ecommerce", "analytics"} \
-                and t["name"] not in _UBIQUITOUS_TECH:
+        if t["category"] in _HOOK_TECH and t["name"] not in _UBIQUITOUS_TECH:
             hooks.append({"hook": f"Saw {name} runs {t['name']} on the site.", "hook_short": f"{name} + {t['name']}",
                           "evidence": f"site HTML ({t['evidence']})", "type": "technographic"})
     pricing = profile.get("pricing") or {}
@@ -140,13 +184,13 @@ def build_sequence(profile: dict, offer: Offer, sequence: str = "cold_4_step", f
     pain = pain or offer.pain
     hooks = personalization_hooks(profile, news)
     if sequence == "trigger_based":  # open with an event (hiring, news), not with a script tag on the site
-        hooks = sorted(hooks, key=lambda h: h["type"] not in ("hiring", "news"))
+        hooks = sorted(hooks, key=lambda h: h["type"] not in _EVENT_HOOKS)
     company = display_name(profile.get("name") or "") or profile.get("domain") or ""
     h1 = hooks[0] if hooks else None
     h2 = hooks[1] if len(hooks) > 1 else None
     proof = offer.proof_point.strip()
     topic = h1["hook_short"] if h1 else f"idea for {company}"
-    is_event = bool(h1) and h1["type"] in ("hiring", "news")
+    is_event = bool(h1) and h1["type"] in _EVENT_HOOKS
     fields = {
         "first_name": first_name or "{{first_name}}",
         "company": company,
