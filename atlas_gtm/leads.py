@@ -693,6 +693,51 @@ def discover_companies(query: str, sources: list[str] | None = None, limit: int 
             "next": "enrich_company(domain) for promising candidates, then score_company"}
 
 
+def qualify_accounts(icp: ICP, query: str | None = None, domains: list[str] | None = None, limit: int = 10,
+                     exclude_domains: list[str] | None = None) -> dict:
+    """The whole lead pipeline in one call: discover (when a query is given), enrich what the workspace
+    does not have yet (in parallel), score, and return compact ranked rows."""
+    if not query and not domains:
+        return {"ok": False, "error": "give a query to search for, domains to qualify, or both"}
+    excluded = {root_domain(d) for d in (exclude_domains or [])}
+    targets: dict[str, dict] = {}
+    for d in domains or []:
+        dom = root_domain(d)
+        if dom and dom not in excluded:
+            targets.setdefault(dom, {"found_via": "given"})
+    search_errors: dict = {}
+    if query and len(targets) < limit:
+        found = discover_companies(query, limit=limit, exclude_domains=[*excluded, *targets])
+        search_errors = found["search_errors"]
+        for c in found["candidates"]:
+            targets.setdefault(c["domain"], {"found_via": c["found_via"], "evidence": c["evidence"]["url"]})
+    names = list(targets)[:limit]
+
+    def profile_of(dom: str) -> dict:
+        saved = Workspace(get_settings().workspace).get_account(dom)
+        return saved["data"] if saved else enrich_company(dom)
+
+    with ThreadPoolExecutor(max_workers=max(1, get_settings().max_parallel)) as pool:
+        profiles = list(pool.map(profile_of, names))
+
+    rows, unreachable = [], []
+    for dom, profile in zip(names, profiles):
+        if not profile.get("ok", True):
+            unreachable.append({"domain": dom, "error": profile.get("error") or "enrichment failed"})
+            continue
+        s = score_company(profile, icp)
+        rows.append({"domain": dom, "name": s["name"], "score": s["score"], "tier": s["tier"], "reasons": s["reasons"],
+                     "missing_data": s["missing_data"], "signals": s["signals"], "disqualified": s["disqualified"],
+                     **targets[dom]})
+    rows.sort(key=lambda r: (bool(r["disqualified"]), -r["score"]))
+    if not rows and (unreachable or search_errors):
+        return {"ok": False, "error": "no account could be qualified", "unreachable": unreachable,
+                "search_errors": search_errors}
+    return {"query": query, "count": len(rows), "accounts": rows, "unreachable": unreachable,
+            "search_errors": search_errors,
+            "next": "outreach_hooks / outreach_sequence for the top accounts; export_accounts for a CSV"}
+
+
 EXPORT_COLUMNS = ["domain", "name", "score", "tier", "country", "employees", "gtm_motion", "open_roles",
                   "hiring_signals", "tech", "linkedin", "role_emails", "url", "description"]
 

@@ -196,3 +196,35 @@ def test_cli_exit_code_follows_the_tool(isolated, tmp_path):
     assert no_file.exit_code == 1 and "cannot read" in json.loads(no_file.stdout)["error"]
     bad_json = runner.invoke(app, ["call", "lint_email", "--args", "{not json"])
     assert bad_json.exit_code == 1 and "not valid JSON" in json.loads(bad_json.stdout)["error"]
+
+
+def test_qualify_accounts_runs_the_pipeline_in_one_call(web):
+    out = ok("qualify_accounts", {"icp": ICP, "query": "fraud detection startups India",
+                                  "domains": ["https://www.riskly.in/pricing"], "limit": 5})
+    assert [(a["domain"], a["tier"], a["found_via"]) for a in out["accounts"]] == [
+        ("acmepay.io", "A", "searxng"), ("riskly.in", "D", "given")]
+    assert out["accounts"][0]["signals"] and set(out["accounts"][1]["missing_data"]) == {"employee count", "hiring data"}
+    assert out["unreachable"] == [{"domain": "deadco.io", "error": "could not read https://deadco.io: ConnectError: name resolution failed"}]
+    assert out["count"] == 2
+
+    # a second call reuses the saved accounts: no site is fetched again
+    before = len(web.calls)
+    again = ok("qualify_accounts", {"icp": ICP, "domains": ["acmepay.io", "riskly.in"]})
+    assert [a["domain"] for a in again["accounts"]] == ["acmepay.io", "riskly.in"] and len(web.calls) == before
+
+    disq = ok("qualify_accounts", {"icp": {"keywords": ["fraud"], "tech_none": ["HubSpot"]}, "domains": ["riskly.in", "acmepay.io"]})
+    assert [(a["domain"], a["tier"]) for a in disq["accounts"]] == [("riskly.in", "D"), ("acmepay.io", "X")]
+
+    nothing = registry.call("qualify_accounts", {"icp": ICP})
+    assert nothing["ok"] is False and "query" in nothing["error"]
+    dead = registry.call("qualify_accounts", {"icp": ICP, "domains": ["deadco.io"]})
+    assert dead["ok"] is False and dead["unreachable"][0]["domain"] == "deadco.io"
+
+
+def test_qualify_from_the_command_line(web, tmp_path):
+    icp = tmp_path / "icp.yaml"
+    icp.write_text("keywords: [fraud, fintech]\ncountries: [IN]\n")
+    res = CliRunner().invoke(app, ["qualify", "--icp", str(icp), "-d", "acmepay.io", "-d", "deadco.io"])
+    out = json.loads(res.stdout)
+    assert res.exit_code == 0 and out["result"]["accounts"][0]["domain"] == "acmepay.io"
+    assert out["result"]["unreachable"][0]["domain"] == "deadco.io"

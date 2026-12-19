@@ -313,6 +313,24 @@ def score_accounts(icp: ICP, domains: list[str] | None = None) -> dict:
     return out
 
 
+@tool("leads")
+def qualify_accounts(icp: ICP, query: str | None = None, domains: list[str] | None = None, limit: int = 10,
+                     exclude_domains: list[str] | None = None) -> dict:
+    """The lead pipeline in one call: find companies for a market query and/or take the domains you give,
+    enrich each (in parallel, reusing saved accounts), score against the ICP, and return ranked rows with
+    reasons, missing data and signals. Sites that could not be read are listed under `unreachable`, never
+    scored. Use this instead of calling discover, enrich and score one domain at a time.
+
+    Args:
+        icp: Ideal customer profile to score against.
+        query: Market / category to search for, e.g. 'fraud detection API for fintech India'.
+        domains: Company domains to qualify (with or without a query).
+        limit: Max accounts to qualify (1-25). Each new account costs a few page fetches.
+        exclude_domains: Domains to skip (existing customers, competitors).
+    """
+    return _leads.qualify_accounts(icp, query, domains, max(1, min(limit, 25)), exclude_domains)
+
+
 @tool("leads", network=False)
 def list_accounts(min_score: float = 0, limit: int = 50) -> dict:
     """List enriched accounts saved in the workspace (CRM-lite), highest score first.
@@ -539,6 +557,6 @@ def atlas_status() -> dict:
             "No web provider? Use your own search tool and pass URLs to research_gather / fetch_page."
             if not web else f"General web search via {web}.",
             "Research flow: research_gather -> write with [source_id] citations -> research_check_citations -> research_build_report.",
-            "Lead flow: discover_companies -> enrich_company -> score_company / score_accounts -> export_accounts.",
+            "Lead flow: qualify_accounts does discover -> enrich -> score in one call; then outreach_sequence, export_accounts.",
         ],
     }

@@ -18,8 +18,8 @@ from .registry import ToolSpec, call, specs
 INSTRUCTIONS = """Atlas GTM: research, lead-gen, sales and marketing tools. They run deterministic code
 (no LLM calls), so reason with your own model and use these for data. Start with atlas_status.
 Research: research_gather -> write your answer citing [source_id] -> research_check_citations ->
-research_build_report. Leads: discover_companies -> enrich_company -> score_company/score_accounts ->
-export_accounts. Every result is {"ok": true, "result": ...} or {"ok": false, "error": ...}; read the error
+research_build_report. Leads: qualify_accounts (discover + enrich + score in one call), or step by step
+with discover_companies -> enrich_company -> score_company; then export_accounts. Every result is {"ok": true, "result": ...} or {"ok": false, "error": ...}; read the error
 and adapt. Unknown data is reported as missing, not as a negative. Ask the user before crm_push_hubspot."""
 
 

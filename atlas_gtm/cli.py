@@ -173,6 +173,15 @@ def score(domains: list[str], icp: Path = typer.Option(..., help="ICP YAML/JSON 
 
 
 @app.command()
+def qualify(query: str = typer.Argument(None, help="Market to search for (optional when --domain is given)"),
+            icp: Path = typer.Option(..., help="ICP YAML/JSON file"),
+            domain: list[str] = typer.Option(None, "--domain", "-d", help="repeatable"), limit: int = 10,
+            pretty: bool = PRETTY):
+    """Find, enrich and score accounts in one go: atlas qualify "fraud API India" --icp icp.yaml"""
+    _run("qualify_accounts", {"icp": _load(icp), "query": query, "domains": domain or None, "limit": limit}, pretty)
+
+
+@app.command()
 def export(min_score: float = 0, fmt: str = typer.Option("csv", "--format"), path: str = None, pretty: bool = PRETTY):
     """Export enriched accounts to CSV/JSON."""
     _run("export_accounts", {"min_score": min_score, "format": fmt, "path": path}, pretty)
