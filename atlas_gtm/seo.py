@@ -27,7 +27,8 @@ def _syllables(word: str) -> int:
 
 
 def flesch_reading_ease(text: str) -> float | None:
-    sentences = max(1, len(re.findall(r"[.!?]+", text)))
+    # a line without a full stop (heading, table cell, bullet) still ends a sentence
+    sentences = sum(max(1, len(re.findall(r"[.!?]+(?=\s|$)", ln))) for ln in text.splitlines() if ln.strip()) or 1
     words = re.findall(r"[A-Za-z]+", text)
     if len(words) < 30:
         return None

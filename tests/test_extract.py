@@ -80,3 +80,46 @@ def test_page_from_response_handles_non_html():
     assert page.text == "Hello there"
     assert page_from_response(resp("PK\ufffd\ufffd\ufffd\ufffd", "application/zip")) == (None, "not a readable page (content-type application/zip)")
     assert page_from_response(resp("  ", "text/plain"))[0] is None
+
+
+def test_inline_markup_does_not_put_spaces_into_sentences():
+    from atlas_gtm.extract import parse_html
+
+    html = ('<html><body><main><h2>Why <em>HTTPX</em>?</h2>'
+            '<p>It includes a <a href="/cli">command line client</a>, supports <b>HTTP/1.1</b> and <b>HTTP/2</b>, and '
+            'grew 38<sup>%</sup> (see <a href="/r">the report</a>).</p>'
+            '<p>First line<br>second line</p><div>Left</div><div>Right</div>'
+            '<pre><code><span>r</span> = <span>httpx</span>.<button class="hover">get</button>(<span>url</span>)</code></pre>'
+            '</main></body></html>')
+    page = parse_html(html, "https://example.com/")
+    assert page.headings == [("h2", "Why HTTPX?")]
+    assert "It includes a command line client, supports HTTP/1.1 and HTTP/2, and grew 38% (see the report)." in page.text
+    assert "First line second line" in page.text  # a line break still separates words
+    assert "r = httpx.get(url)" in page.text
+    assert "LeftRight" not in page.text
+
+
+def test_text_in_plain_divs_is_kept_and_adjacent_items_stay_apart():
+    from atlas_gtm.extract import parse_html
+
+    html = ('<html><body><main><div class="hero"><span>Stop fraud before it happens.</span><span>Trusted by 400 lenders.</span>'
+            '<div>Realtime scoring for <a href="/upi">UPI</a> and cards</div></div>'
+            '<div><a href="/get">Get Sentinel®</a><a href="/docs">Read the docs</a></div>'
+            '<div><span>$</span><span>49</span><span>/mo</span> <span>Node.js</span><sup>®</sup></div>'
+            '<div hidden>mobile menu copy</div><div style="display:none">cookie text</div>'
+            '<p>Only paragraph.</p></main></body></html>')
+    lines = parse_html(html, "https://example.com/").text.splitlines()
+    assert lines == ["Stop fraud before it happens. Trusted by 400 lenders.", "Realtime scoring for UPI and cards",
+                     "Get Sentinel® Read the docs", "$49/mo Node.js®", "Only paragraph."]
+
+
+def test_socials_prefer_the_profile_over_share_and_deep_links():
+    from atlas_gtm.extract import parse_html
+
+    html = ('<html><body><a href="https://github.com/acme/site/issues/new?template=bug.yaml">Report a bug</a>'
+            '<a href="https://twitter.com/intent/tweet?text=hi">Share</a><a href="https://youtube.com/watch?v=abc">Demo</a>'
+            '<a href="https://github.com/acme">GitHub</a><a href="https://twitter.com/acmehq">Twitter</a>'
+            '<a href="https://www.linkedin.com/company/acme/">LinkedIn</a></body></html>')
+    socials = parse_html(html, "https://acme.com/").socials
+    assert socials["github"] == "https://github.com/acme" and socials["twitter"] == "https://twitter.com/acmehq"
+    assert socials["linkedin"].endswith("/company/acme/") and "youtube" not in socials  # a video is not a channel

@@ -202,3 +202,13 @@ def test_hosted_sites_are_not_discovery_candidates(isolated, monkeypatch):
                {"title": "Sentinel", "url": "https://sentinel.dev/", "snippet": "", "source": "searxng"}]
     monkeypatch.setattr(leads, "search", lambda q, s, limit: {"results": results, "errors": {}})
     assert [c["domain"] for c in leads.discover_companies("fraud api")["candidates"]] == ["sentinel.dev"]
+
+
+def test_failed_job_board_lookup_is_reported_as_a_failed_lookup(isolated):
+    isolated.serve("https://riskly.in", '<html><head><title>Riskly</title></head><body><main><p>Riskly helps lenders.</p></main></body></html>')
+    for url in ("https://boards-api.greenhouse.io/v1/boards/riskly/jobs", "https://api.lever.co/v0/postings/riskly?mode=json",
+                "https://api.ashbyhq.com/posting-api/job-board/riskly"):
+        isolated.serve(url, status=0, error="ProxyError: 403 Forbidden")
+    h = leads.hiring_signals("riskly.in")
+    assert h["ats"] is None and h["note"].startswith("job board lookups failed (greenhouse: ProxyError")
+    assert leads.score_company({"ok": True, "domain": "riskly.in", "hiring": h}, ICP(hiring_departments=["sales"]))["missing_data"] == ["hiring data"]

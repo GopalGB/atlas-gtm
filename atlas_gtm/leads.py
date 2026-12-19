@@ -327,16 +327,16 @@ _ATS_ENDPOINTS = {
 }
 
 
-def _ats_jobs(ats: str, token: str) -> list[dict] | None:
-    """Open roles on a public job board. None means the board does not exist or could not be read,
-    which is different from a board that exists and lists nothing."""
+def _ats_jobs(ats: str, token: str) -> tuple[list[dict] | None, str | None]:
+    """(open roles, error). Roles are None when there is no such board (a 404, no error) or when the
+    lookup itself failed (error says why). Both differ from a board that exists and lists nothing."""
     r = fetcher().get(_ATS_ENDPOINTS[ats].format(token=token), check_robots=False, max_bytes=40_000_000)
     if not r.ok:
-        return None
+        return None, None if r.status in (400, 404, 410) else f"{ats}: {r.error}"
     try:
-        return _parse_ats(ats, r.json())
+        return _parse_ats(ats, r.json()), None
     except (ValueError, KeyError, TypeError, AttributeError):
-        return None
+        return None, f"{ats}: unreadable response"
 
 
 def _parse_ats(ats: str, data) -> list[dict]:
@@ -373,8 +373,11 @@ def hiring_signals(domain: str, html_hint: str = "", guess: bool = True) -> dict
         boards = [(ats, token, "guessed-token") for ats in ("greenhouse", "lever", "ashby")]
     jobs: list[dict] = []
     used = None
+    lookup_errors: list[str] = []
     for ats, token, matched_by in boards:
-        found = _ats_jobs(ats, token)
+        found, error = _ats_jobs(ats, token)
+        if error:
+            lookup_errors.append(error)
         if found is None:
             continue
         linked = matched_by == "link-on-site"
@@ -385,9 +388,11 @@ def hiring_signals(domain: str, html_hint: str = "", guess: bool = True) -> dict
         if linked and found:
             break
     if used is None:
-        return {"domain": domain, "open_roles": 0, "ats": None,
-                "note": "no public job board found (the company may use another ATS, or not be hiring): "
-                        "hiring is unknown, not zero"}
+        note = ("no public job board found (the company may use another ATS, or not be hiring): "
+                "hiring is unknown, not zero")
+        if lookup_errors:  # we could not even ask
+            note = f"job board lookups failed ({'; '.join(lookup_errors[:3])}): hiring is unknown, not zero"
+        return {"domain": domain, "open_roles": 0, "ats": None, "note": note}
     # A guessed board is only as good as the name match, unless its postings live on the company's domain.
     verified = used["matched_by"] == "link-on-site" or any(
         root_domain(j["url"]) == domain for j in jobs if j.get("url"))

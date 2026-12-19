@@ -28,3 +28,9 @@ def test_watch_page_reports_readable_times(isolated):
     isolated.overrides[url] = "<html><body><main><p>Starter plan costs $19 per month for small teams.</p></main></body></html>"
     assert seo.watch_page(url)["changed"] is None
     assert seo.watch_page(url)["previous_at"].endswith("Z")
+
+
+def test_reading_ease_counts_lines_without_full_stops_as_sentences():
+    table = "\n".join(["Ubuntu Pro for desktops", "Security patching for ten years", "Free for personal use on five machines"] * 12)
+    prose = " ".join(["Ubuntu Pro for desktops gives security patching for ten years."] * 12)
+    assert seo.flesch_reading_ease(table) > 40 and abs(seo.flesch_reading_ease(table) - seo.flesch_reading_ease(prose)) < 40

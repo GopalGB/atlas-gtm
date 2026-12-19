@@ -171,7 +171,8 @@ def build_sequence(profile: dict, offer: Offer, sequence: str = "cold_4_step", f
                       if step["channel"] == "email" else None})
     warnings = []
     if not hooks:
-        warnings.append("no evidence-backed hook found for this account: write the opening line yourself ({{hook}})")
+        warnings.append("no evidence-backed hook found for this account: the drafts are not personalised, "
+                        "so write the opening line yourself")
     elif sequence == "trigger_based" and not is_event:
         warnings.append("no trigger event (hiring, news) found; the opener uses a weaker hook")
     return {"ok": True, "sequence": sequence, "hooks_used": [h for h in (h1, h2) if h], "all_hooks": hooks,
