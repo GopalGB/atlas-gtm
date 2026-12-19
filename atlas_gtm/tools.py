@@ -221,17 +221,22 @@ def discover_companies(query: str, sources: list[str] | None = None, limit: int 
 
 
 @tool("leads")
-def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True) -> dict:
+def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True,
+                   include_firmographics: bool = True) -> dict:
     """Build a company profile from its own website + public job boards: name, description, location hints,
-    employee range (if published), GTM motion (sales-led / product-led), pricing signals, tech stack,
-    key pages, socials, role-based emails, and hiring signals. Saved to the workspace for scoring/export.
+    employee count (from the site, else Wikidata), GTM motion (sales-led / product-led), pricing signals,
+    tech stack, key pages, socials, role-based emails, and hiring signals. Saved to the workspace for
+    scoring/export.
 
     Args:
         domain: Company domain or URL, e.g. 'acme.com'.
         max_pages: Extra pages to read (about, pricing, careers, customers).
         include_hiring: Read the company's public job board for open roles (nine ATS systems).
+        include_firmographics: Look the company up in Wikidata (by official website) for headcount,
+            headquarters country and founding year. Only notable companies are there.
     """
-    return _leads.enrich_company(domain, max(0, min(max_pages, 6)), include_hiring)
+    return _leads.enrich_company(domain, max(0, min(max_pages, 6)), include_hiring,
+                                 include_firmographics=include_firmographics)
 
 
 @tool("leads")

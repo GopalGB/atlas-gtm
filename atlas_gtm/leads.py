@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
-from . import jobboards
+from . import firmographics, jobboards
 from .config import get_settings
 from .extract import Page, organization_facts, parse_html, truncate
 from .http import fetcher
@@ -227,10 +227,13 @@ def _location_country(location: str) -> str | None:
 
 
 def _country_votes(domain: str, facts: dict, phones: list[str], text: str,
-                   job_locations: dict[str, int] | None = None) -> Counter:
-    """Weighted evidence for where a company operates: structured address 3, job locations
-    (one per open role, capped at 6), country TLD 2, phone prefix 1, footer text 1."""
+                   job_locations: dict[str, int] | None = None, registered: str | None = None) -> Counter:
+    """Weighted evidence for where a company operates: structured address 3, headquarters country on
+    record (Wikidata) 3, job locations (one per open role, capped at 6), country TLD 2, phone prefix 1,
+    footer text 1."""
     votes: Counter = Counter()
+    if registered:
+        votes[registered] += 3
     tld = domain.rsplit(".", 1)[-1]
     if tld in _COUNTRY_TLDS:
         votes[_COUNTRY_TLDS[tld]] += 2
@@ -405,7 +408,8 @@ def company_name(page: Page, domain: str) -> str:
     return str(name or domain)
 
 
-def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True, save: bool = True) -> dict:
+def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True, save: bool = True,
+                   include_firmographics: bool = True) -> dict:
     domain = root_domain(domain)
     if not domain:
         return {"domain": domain, "ok": False, "error": "not a domain or URL"}
@@ -469,8 +473,19 @@ def enrich_company(domain: str, max_pages: int = 4, include_hiring: bool = True,
     }
     if include_hiring:
         profile["hiring"] = hiring_signals(domain, html_hint=all_html, company=profile["name"])
+    firmo = None
+    if include_firmographics:
+        firmo, firmo_error = firmographics.lookup(domain)
+        profile["firmographics"] = firmo if firmo or not firmo_error else {"error": firmo_error}
+    if firmo:
+        # The company's own site wins; the public record fills what the site does not say.
+        if not profile["employees"] and firmo.get("employees"):
+            profile["employees"] = {"min": firmo["employees"], "max": firmo["employees"], "source": "wikidata",
+                                    **({"as_of": firmo["employees_as_of"]} if firmo.get("employees_as_of") else {})}
+        if firmo.get("founded"):
+            profile["facts"].setdefault("foundingDate", firmo["founded"])
     votes = _country_votes(domain, facts, page.phones, texts.get("about", "") + page.text,
-                           (profile.get("hiring") or {}).get("top_locations"))
+                           (profile.get("hiring") or {}).get("top_locations"), (firmo or {}).get("country"))
     profile["country_hints"] = [c for c, _ in votes.most_common()]
     profile["country"] = profile["country_hints"][0] if votes else None
     if save:
@@ -538,7 +553,8 @@ def score_company(profile: dict, icp: ICP) -> dict:
             lo, hi = emp.get("min") or emp.get("max"), emp.get("max") or emp.get("min")
             ok = (icp.min_employees is None or hi >= icp.min_employees) and (icp.max_employees is None or lo <= icp.max_employees)
             comps["size"] = 1.0 if ok else 0.0
-            reasons.append(f"employees {lo}-{hi}")
+            where = f" ({emp['source']}{', ' + emp['as_of'] if emp.get('as_of') else ''})" if emp.get("source") else ""
+            reasons.append(f"employees {lo if lo == hi else f'{lo}-{hi}'}{where}")
         else:
             comps["size"] = NEUTRAL
             missing.append("employee count")
@@ -693,7 +709,8 @@ def export_accounts(min_score: float = 0, fmt: str = "csv", path: str | None = N
         rows.append({
             "domain": acc["domain"], "name": acc["name"], "score": acc.get("score"), "tier": acc.get("tier"),
             "country": ",".join(p.get("country_hints") or []),
-            "employees": f"{emp.get('min')}-{emp.get('max')}" if emp else "",
+            "employees": (str(emp.get("min")) if emp.get("min") == emp.get("max") else
+                          f"{emp.get('min')}-{emp.get('max')}") if emp else "",
             "gtm_motion": ",".join(p.get("gtm_motion") or []),
             "open_roles": (p.get("hiring") or {}).get("open_roles", ""),
             "hiring_signals": "; ".join((p.get("hiring") or {}).get("signals", [])),
