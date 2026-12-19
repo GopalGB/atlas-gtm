@@ -25,7 +25,7 @@ def grow(isolated) -> None:
     """Three weeks later: more sales roles, Segment added, HubSpot gone, a new price, a security page."""
     jobs = json.loads(fixture("greenhouse_acmepay.json"))
     jobs["jobs"] += [{"title": "Account Executive, Mid-Market", "location": {"name": "Mumbai"},
-                      "absolute_url": "https://boards.greenhouse.io/acmepay/jobs/9%d" % i} for i in range(4)]
+                      "absolute_url": f"https://boards.greenhouse.io/acmepay/jobs/9{i}"} for i in range(4)]
     isolated.serve(BOARD, json.dumps(jobs), content_type="application/json")
     home = (fixture("acme_home.html")
             .replace('<script src="//js.hs-scripts.com/123456.js"></script>', '<script src="https://cdn.segment.com/analytics.js/v1/x/analytics.min.js"></script>')

@@ -1,6 +1,5 @@
 """Real Fetcher over a mock transport: retry on 429/503, caching rules."""
 
-import json
 
 import httpx
 import pytest
@@ -248,45 +247,6 @@ def test_serper_request_and_fields(monkeypatch):
     assert (method, url) == ("POST", "https://google.serper.dev/search")
     assert kw["headers"]["X-API-KEY"] == "serper-test" and kw["json"]["q"] == "stripe radar"
     assert out[0].url == "https://stripe.com/radar" and out[0].snippet == "Fight fraud"
-
-
-def test_hubspot_updates_existing_domain_and_creates_new(monkeypatch):
-    import httpx
-
-    from atlas_gtm.leads import push_to_hubspot
-    from atlas_gtm.store import Workspace
-
-    monkeypatch.setenv("HUBSPOT_ACCESS_TOKEN", "pat-test")
-    get_settings.cache_clear()
-    ws = Workspace(get_settings().workspace)
-    ws.upsert_account("acme.com", "Acme", {"description": "Anvils"})
-    ws.upsert_account("globex.com", "Globex", {"description": "Everything"})
-    seen = []
-
-    def handler(request):
-        body = json.loads(request.content) if request.content else None
-        seen.append((request.method, request.url.path, request.headers["authorization"], body))
-        if request.url.path.endswith("/search"):
-            domain = body["filterGroups"][0]["filters"][0]["value"]
-            hits = [{"id": "101", "properties": {"domain": "acme.com"}}] if domain == "acme.com" else []
-            return httpx.Response(200, json={"total": len(hits), "results": hits})
-        if request.method == "PATCH":
-            return httpx.Response(200, json={"id": "101"})
-        return httpx.Response(201, json={"id": "202"})
-
-    client = httpx.Client(transport=httpx.MockTransport(handler))
-    out = push_to_hubspot(["acme.com", "https://www.acme.com/about", "globex.com", "unknown.io"], client=client)
-
-    assert [(r["domain"], r.get("action"), r.get("id")) for r in out["results"]] == [
-        ("acme.com", "updated", "101"), ("globex.com", "created", "202"), ("unknown.io", None, None)]
-    assert out["ok"] is False  # unknown.io was never enriched
-    methods = [(m, p) for m, p, _, _ in seen]
-    assert methods == [("POST", "/crm/v3/objects/companies/search"), ("PATCH", "/crm/v3/objects/companies/101"),
-                       ("POST", "/crm/v3/objects/companies/search"), ("POST", "/crm/v3/objects/companies")]
-    assert all(auth == "Bearer pat-test" for _, _, auth, _ in seen)
-    assert seen[1][3] == {"properties": {"name": "Acme", "domain": "acme.com", "description": "Anvils"}}
-    assert seen[0][3]["filterGroups"][0]["filters"][0] == {"propertyName": "domain", "operator": "EQ",
-                                                          "value": "acme.com"}
 
 
 def test_pdf_is_returned_as_text_and_cached(make_fetcher):

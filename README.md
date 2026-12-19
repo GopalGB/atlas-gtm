@@ -224,7 +224,7 @@ Copy `.env.example` to `.env`. All settings are optional.
 | `SEARXNG_URL` / `BRAVE_API_KEY` / `TAVILY_API_KEY` / `SERPER_API_KEY` | General web search provider |
 | `GITHUB_TOKEN` | Higher GitHub search rate limits |
 | `ATLAS_SEC_CONTACT` | Enables SEC EDGAR search (e.g. `YourCo ops@yourco.com`) |
-| `HUBSPOT_ACCESS_TOKEN` | Enables `crm_push_hubspot` (private app token with `crm.objects.companies.read` and `.write`; updates the company with the same domain, else creates one) |
+| `HUBSPOT_ACCESS_TOKEN` | Enables `crm_push_hubspot`. Private app token with `crm.objects.companies.read` and `.write`: updates the company with the same domain (filling empty fields only), else creates one. Add `crm.schemas.companies.read` and `.write` and the push also keeps `atlas_score`, `atlas_tier`, `atlas_signals`, `atlas_open_roles` and `atlas_tech_stack` up to date |
 | `ATLAS_RESPECT_ROBOTS`, `ATLAS_PER_HOST_DELAY`, `ATLAS_CACHE_TTL` | Crawl politeness and caching |
 | `ANTHROPIC_API_KEY`, `ATLAS_MODEL`, `ATLAS_BUDGET_USD` | Optional Claude layer |
 
@@ -246,6 +246,8 @@ atlas_gtm/
   credibility.py    source credibility tiers
   leads.py          discovery, enrichment, hiring signals, ICP scoring, export, HubSpot
   jobboards.py      readers for nine public job boards
+  firmographics.py  headcount, HQ country and founding year from Wikidata
+  hubspot.py        company upsert with atlas_* score fields
   techstack.py      ~90 technology signatures
   outreach.py       hooks, sequences, email linter
   seo.py            SEO audit, content gap, SERP snapshot, page monitoring

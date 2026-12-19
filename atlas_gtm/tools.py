@@ -11,6 +11,7 @@ from email.utils import parsedate_to_datetime
 from typing import Literal
 
 from . import __version__
+from . import hubspot as _hubspot
 from . import leads as _leads
 from . import outreach as _outreach
 from . import research as _research
@@ -359,12 +360,13 @@ def export_accounts(min_score: float = 0, format: Literal["csv", "json"] = "csv"
 @tool("leads", side_effects=True)
 def crm_push_hubspot(domains: list[str]) -> dict:
     """Upsert enriched accounts into HubSpot companies: updates the company with the same domain, else creates
-    one (needs HUBSPOT_ACCESS_TOKEN). Ask the user before calling.
+    one (needs HUBSPOT_ACCESS_TOKEN). On an existing company only empty standard fields are filled; the ICP
+    score, tier, signals, open roles and tech stack go to atlas_* properties. Ask the user before calling.
 
     Args:
         domains: Enriched account domains to push.
     """
-    return _leads.push_to_hubspot(domains)
+    return _hubspot.push(domains)
 
 
 @tool("leads")
