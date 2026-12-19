@@ -2,7 +2,7 @@
 
 **Research, lead generation, sales and marketing tools that any AI agent can use, at zero LLM-token cost.**
 
-Atlas is a toolbox, not another chatbot. Its 28 tools are deterministic code: search APIs, polite
+Atlas is a toolbox, not another chatbot. Its 30 tools are deterministic code: search APIs, polite
 crawling, HTML parsing, BM25 ranking and rule-based scoring. Your agent's own model does the
 reasoning, so Atlas adds no LLM bill of its own. You plug it into Claude Code, Claude Desktop,
 Cursor or your own framework through **MCP**, the **CLI** (JSON out) or **exported tool schemas**.
@@ -60,10 +60,17 @@ autopilot agent.
 git clone https://github.com/GopalGB/atlas-gtm.git && cd atlas-gtm
 pip install -e .            # tools + MCP server + CLI (zero tokens)
 pip install -e ".[llm]"     # + optional Claude layer
+pip install -e ".[browser]" # + optional headless browser for JavaScript-built pages
 ```
 
-Not on PyPI yet. Python 3.10+. If `atlas` is not on your PATH (a virtualenv that is not active, for
-example), `python -m atlas_gtm` is the same command.
+Or run it without installing anything, straight from the repository (needs [uv](https://docs.astral.sh/uv/)):
+
+```bash
+uvx --from git+https://github.com/GopalGB/atlas-gtm atlas-gtm status
+```
+
+Not on PyPI yet (see Releasing below). Python 3.10+. If `atlas` is not on your PATH (a virtualenv
+that is not active, for example), `python -m atlas_gtm` is the same command.
 
 ## Connect it to your agent
 
@@ -71,6 +78,8 @@ example), `python -m atlas_gtm` is the same command.
 
 ```bash
 claude mcp add atlas-gtm -- atlas mcp
+# or, with nothing installed:
+claude mcp add atlas-gtm -- uvx --from git+https://github.com/GopalGB/atlas-gtm atlas-gtm mcp
 ```
 
 Once `atlas` is installed and on your PATH, opening this repo in Claude Code also works: the
@@ -109,7 +118,7 @@ atlas call score_company --args '{"domain":"acme.com","icp":{"keywords":["fraud"
 | Category | Tools |
 |---|---|
 | Research | `web_search`, `fetch_page`, `research_gather`, `research_ledger`, `research_verify_claims`, `research_check_citations`, `research_build_report`, `source_credibility` |
-| Leads | `discover_companies`, `enrich_company`, `hiring_signals`, `detect_tech_stack`, `score_company`, `score_accounts`, `list_accounts`, `export_accounts`, `crm_push_hubspot`* |
+| Leads | `qualify_accounts`, `discover_companies`, `enrich_company`, `hiring_signals`, `detect_tech_stack`, `score_company`, `score_accounts`, `account_changes`, `list_accounts`, `export_accounts`, `crm_push_hubspot`* |
 | Sales | `company_news`, `outreach_hooks`, `outreach_sequence`, `lint_email` |
 | Marketing | `seo_audit`, `content_gap`, `serp_snapshot`, `watch_page` |
 | Workspace | `save_note`, `list_artifacts`, `atlas_status` |
@@ -151,16 +160,30 @@ same loop: `research_gather` → write → `research_check_citations` → fix �
 ### Lead generation
 
 ```bash
+atlas qualify "fraud detection API for fintech India" --icp examples/icp.yaml   # discover + enrich + score
+atlas export --min-score 55                                     # workspace/accounts.csv
+atlas changes acmepay.io                                        # later: what changed since the last look
+```
+
+`qualify` is the short path. The steps are also there one by one:
+
+```bash
 atlas discover "fraud detection API for fintech India" --limit 25
 atlas score acmepay.io other.com --icp examples/icp.yaml      # enriches if needed, ranks with reasons
-atlas export --min-score 55                                     # workspace/accounts.csv
 ```
 
 Discovery classifies each search result as a company, a list article ("top 20 fraud detection
 startups") or noise, opens the list articles and collects the companies they link to
 (`--no-lists` skips that). Enrichment reads the site and public job boards. It records the
 company's country from its structured address, job locations, domain and phone numbers, and
-lists open roles by department.
+lists open roles by department. Headcount, headquarters country and founding year come from the
+site when it states them, otherwise from Wikidata (matched by official website; only notable
+companies are there), and the profile says which.
+
+`atlas changes <domain>` reads a company again and reports what is different: open roles by
+department, technologies added or dropped, pricing, key pages, messaging. Run it weekly for your
+target accounts. A fresh change becomes the first outreach hook ("open sales roles went from 3 to
+7 in the last 3 weeks"), and each run with changes is appended to `workspace/changes/`.
 
 `examples/icp.yaml` covers keywords, negative keywords, `tech_any` and `tech_none`, countries,
 employee range, required pages, hiring departments, GTM motion and weights.
@@ -249,7 +272,7 @@ Copy `.env.example` to `.env`. All settings are optional.
 
 ```
 atlas_gtm/
-  tools.py          agent-facing tool catalog (the 28 tools)
+  tools.py          agent-facing tool catalog (the 30 tools)
   registry.py       one registry -> MCP server, CLI, JSON schemas; errors returned as data
   mcp_server.py     MCP stdio server (mcp SDK 1.20+ and 2.x)
   cli.py            `atlas` command
@@ -281,6 +304,14 @@ pytest          # fully offline: fixtures, whole pipelines end to end, a real MC
                 # and the Claude layer driven through the real SDK against a mock server
 ruff check .
 ```
+
+### Releasing
+
+The version lives in `atlas_gtm/__init__.py`. To publish: once, on pypi.org, add this repository as
+a trusted publisher for `atlas-gtm` (workflow `release.yml`, environment `pypi`). Then create a
+GitHub release tagged `v<version>`. The workflow runs the tests, checks the tag against the
+version, builds and uploads. After the first release `pip install atlas-gtm` and
+`uvx atlas-gtm mcp` work.
 
 ## Responsible use
 

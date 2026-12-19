@@ -25,11 +25,14 @@ any `possible_conflicts` explicitly.
 
 ## Lead generation
 
-`discover_companies` → `enrich_company` (per domain) → `score_company` / `score_accounts` with an
-ICP → `export_accounts`. Scores include reasons and missing data. Report both. Unknown data scores neutral
+`qualify_accounts(icp, query?, domains?)` does discover → enrich → score in one call and returns ranked
+rows; use it unless you need one step on its own (`discover_companies`, `enrich_company`,
+`score_company`, `score_accounts`). Then `export_accounts`. Scores include reasons and missing data. Report both. Unknown data scores neutral
 (half credit), so say what is missing rather than treating it as a negative. A company that could
 not be enriched has no score: report it as unreachable. When hiring data has `board_verified: false`
 the job board was matched by guessing its name, so confirm it before quoting open roles.
+`account_changes(domain)` re-reads a saved company and lists what changed since the last look; run it
+before outreach to accounts you enriched a while ago.
 
 ## Outreach
 

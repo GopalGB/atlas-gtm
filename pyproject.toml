@@ -4,15 +4,24 @@ build-backend = "hatchling.build"
 
 [project]
 name = "atlas-gtm"
-version = "0.2.0"
+dynamic = ["version"]
 description = "Zero-token research, lead-gen, sales and marketing tools for AI agents (MCP + CLI), with an optional Claude-powered deep-research layer."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 keywords = ["ai-agents", "mcp", "deep-research", "lead-generation", "sales", "marketing", "seo", "claude"]
 classifiers = [
-  "Programming Language :: Python :: 3",
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
   "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Internet :: WWW/HTTP :: Indexing/Search",
+  "Topic :: Office/Business",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
@@ -31,8 +40,21 @@ llm = ["anthropic>=2.18"]
 browser = ["playwright>=1.40"]
 dev = ["pytest>=8.0", "ruff>=0.6", "anthropic>=2.18"]
 
+[project.urls]
+Homepage = "https://github.com/GopalGB/atlas-gtm"
+Issues = "https://github.com/GopalGB/atlas-gtm/issues"
+Changelog = "https://github.com/GopalGB/atlas-gtm/blob/main/CHANGELOG.md"
+
 [project.scripts]
 atlas = "atlas_gtm.cli:app"
+atlas-gtm = "atlas_gtm.cli:app"   # same command under the package's name, so `uvx atlas-gtm mcp` works
+
+[tool.hatch.version]
+path = "atlas_gtm/__init__.py"
+
+[tool.hatch.build.targets.sdist]
+include = ["atlas_gtm", "tests", "examples", "deploy", "docker-compose.yml", "README.md", "AGENTS.md",
+           "CHANGELOG.md", "LICENSE", ".env.example"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["atlas_gtm"]
